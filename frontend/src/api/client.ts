@@ -102,6 +102,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
+  getJob: (jobId: string) => req<{ id: string; status: string; error_message?: string }>(`/api/v1/jobs/${jobId}`),
   cancelJob: (jobId: string) => req<Record<string, any>>(`/api/v1/jobs/${jobId}/cancel`, { method: "POST" }),
   checkpoints: () => req<{ checkpoints: CheckpointItem[] }>("/api/v1/checkpoints"),
   importCheckpoint: (file: File, modelId: string, name: string) => {
@@ -125,8 +126,10 @@ export const api = {
     }),
   subscribeJob: (jobId: string, onEvent: (ev: JobEvent) => void, onDone: () => void) => {
     const es = new EventSource(`/api/v1/jobs/${jobId}/events`);
+    let errorCount = 0;
     const handle = (raw: MessageEvent) => {
       try {
+        errorCount = 0;
         const ev = JSON.parse(raw.data) as JobEvent;
         onEvent(ev);
         if ((ev.type === "status" && (ev.stage === "done" || ev.stage === "cancelled")) || ev.type === "error") {
@@ -139,8 +142,18 @@ export const api = {
     };
     ["status", "metric", "checkpoint", "log", "error"].forEach((evName) => es.addEventListener(evName, handle));
     es.onerror = () => {
-      es.close();
-      onDone();
+      errorCount += 1;
+      api.getJob(jobId).then((job) => {
+        if (["completed", "failed", "cancelled"].includes(job.status) || errorCount >= 5) {
+          es.close();
+          onDone();
+        }
+      }).catch(() => {
+        if (errorCount >= 5) {
+          es.close();
+          onDone();
+        }
+      });
     };
     return () => es.close();
   },

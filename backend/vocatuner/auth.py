@@ -47,11 +47,13 @@ def create_auth_middleware(
 
         if _matches(query_token, token):
             response = await call_next(request)
+            is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
             response.set_cookie(
                 key=COOKIE_NAME,
                 value=token,
                 httponly=True,
                 samesite="lax",
+                secure=is_https,
             )
             return response
 

@@ -44,16 +44,10 @@ class JobContext:
     _extra: dict[str, Any] = field(default_factory=dict)
 
 
-def _backend_root() -> str:
-    return str(Path(__file__).resolve().parents[2])
-
-
 def _subprocess_env() -> dict[str, str]:
     env = dict(os.environ)
-    backend = _backend_root()
-    existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{backend}{os.pathsep}{existing}" if existing else backend
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONUTF8"] = "1"
     return env
 
 
@@ -268,12 +262,17 @@ class JobManager:
                     await runner_coro_factory(ctx)
                     if ctx.cancelled or ctx.cancel_flag.exists():
                         self.store.update_job(job.id, status="cancelled")
+                        await ctx.emit({"type": "status", "stage": "cancelled", "message": "Job cancelled."})
                     else:
                         self.store.update_job(job.id, status="completed", progress=1.0)
                         await ctx.emit({"type": "status", "stage": "done", "message": "Job completed."})
             except Exception as exc:
-                self.store.update_job(job.id, status="failed", error_message=str(exc))
-                await ctx.emit({"type": "error", "code": "UNKNOWN", "message": str(exc), "hint": "Check logs.jsonl."})
+                if ctx.cancelled or ctx.cancel_flag.exists():
+                    self.store.update_job(job.id, status="cancelled")
+                    await ctx.emit({"type": "status", "stage": "cancelled", "message": "Job cancelled."})
+                else:
+                    self.store.update_job(job.id, status="failed", error_message=str(exc))
+                    await ctx.emit({"type": "error", "code": "UNKNOWN", "message": str(exc), "hint": "Check logs.jsonl."})
             finally:
                 if job_type == "model_install" and model_id:
                     self._installing_models.discard(model_id)
@@ -352,7 +351,11 @@ class JobManager:
                 raise GPUConflictError("GPU is busy with another task. Please try again shortly.") from exc
 
         try:
+            from vocatuner.models.base import strip_inline_tags
+
             adapter = self.registry.get_adapter(model_id)
+            if not adapter.spec.supports_inline_tags:
+                request = request.model_copy(update={"text": strip_inline_tags(request.text)})
             if model_id == "dry_run":
                 venv_py = Path(sys.executable)
             elif is_env_ready(self.envs_dir, model_id):
@@ -367,8 +370,12 @@ class JobManager:
 
             def _exec() -> tuple[int, str]:
                 proc = spawn_managed_process(cmd)
-                out, _ = proc.communicate(timeout=180)
-                return proc.returncode, out or ""
+                try:
+                    out, _ = proc.communicate(timeout=180)
+                    return proc.returncode, out or ""
+                except subprocess.TimeoutExpired as exc:
+                    terminate_process_group(proc)
+                    raise RuntimeError("Synthesis timed out after 180 seconds.") from exc
 
             rc, output = await asyncio.to_thread(_exec)
             latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -387,6 +394,14 @@ class JobManager:
             if uses_gpu and self._gpu_lock.locked():
                 self._gpu_lock.release()
 
+    def _graceful_stop_process(self, proc: subprocess.Popen[str], grace_sec: float = 2.0) -> None:
+        deadline = time.monotonic() + grace_sec
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                return
+            time.sleep(0.1)
+        terminate_process_group(proc)
+
     async def cancel_job(self, job_id: str) -> JobRecord:
         job = self.store.get_job(job_id)
         if not job:
@@ -396,7 +411,7 @@ class JobManager:
             ctx.cancelled = True
             ctx.cancel_flag.write_text("cancel", encoding="utf-8")
             if ctx.process is not None:
-                await asyncio.to_thread(terminate_process_group, ctx.process)
+                await asyncio.to_thread(self._graceful_stop_process, ctx.process)
         else:
             flag = self.job_dir(job_id) / "cancel.flag"
             flag.write_text("cancel", encoding="utf-8")
@@ -410,9 +425,21 @@ class JobManager:
             await asyncio.wait_for(task, timeout=timeout)
 
     async def shutdown(self) -> None:
+        for ctx in list(self._contexts.values()):
+            ctx.cancelled = True
+            try:
+                ctx.cancel_flag.write_text("cancel", encoding="utf-8")
+            except OSError:
+                pass
+            if ctx.process is not None:
+                await asyncio.to_thread(terminate_process_group, ctx.process, 2.0)
         tasks = list(self._tasks.values())
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                for t in tasks:
+                    t.cancel()
 
     async def stream_events(self, job_id: str) -> AsyncIterator[dict[str, Any]]:
         """Replay persisted JSONL events then yield live events until job hits a terminal state."""

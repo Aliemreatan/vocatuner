@@ -150,3 +150,24 @@ def test_checkpoint_export_import_and_hf_push_private_default(tmp_path):
     url = jm.push_checkpoint_to_hf(ckpt.id, "user/my-voice", hf_token="hf_ephemeral", api_client=FakeHfApi())
     assert calls["create"] == ("user/my-voice", True)
     assert "user/my-voice" in url
+
+
+@pytest.mark.asyncio
+async def test_io_lane_cancel_marks_cancelled_and_emits_event(tmp_path):
+    store = StudioStore(tmp_path / "studio.db")
+    store.init_schema()
+    jm = JobManager(store, ModelRegistry(store), tmp_path, tmp_path / "envs")
+
+    async def raising_install(ctx):
+        while not ctx.cancel_flag.exists():
+            await asyncio.sleep(0.02)
+        raise RuntimeError("Installation cancelled by user.")
+
+    job = await jm.submit_io_job("model_install", {"model_id": "xtts_v2"}, runner_coro_factory=raising_install)
+    await asyncio.sleep(0.04)
+    await jm.cancel_job(job.id)
+    await jm.wait_for_job(job.id)
+    assert store.get_job(job.id).status == "cancelled"
+    events = [ev async for ev in jm.stream_events(job.id)]
+    assert any(ev.get("type") == "status" and ev.get("stage") == "cancelled" for ev in events)
+

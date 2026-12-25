@@ -14,7 +14,8 @@ export default function App() {
   const [models, setModels] = useState<ModelItem[]>([]);
   const [datasets, setDatasets] = useState<DatasetItem[]>([]);
   const [activeDatasetId, setActiveDatasetId] = useState<string | null>(null);
-  const [selectedModelId, setSelectedModelId] = useState<string>("voxcpm2");
+  const [selectedModelId, setSelectedModelId] = useState<string>("dry_run");
+  const userPickedModelRef = useRef(false);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [activeJobLabel, setActiveJobLabel] = useState<string>("");
   const [jobEvents, setJobEvents] = useState<JobEvent[]>([]);
@@ -26,6 +27,11 @@ export default function App() {
 
   const notify = (msg: string, tone: "info" | "warn" | "err" = "info") => setBanner({ msg, tone });
 
+  const handleSelectModel = (id: string) => {
+    userPickedModelRef.current = true;
+    setSelectedModelId(id);
+  };
+
   const refreshAll = async () => {
     try {
       const [st, m, ds] = await Promise.all([api.status(), api.models(), api.datasets()]);
@@ -34,6 +40,17 @@ export default function App() {
       setDatasets(ds.datasets);
       if (!activeDatasetId && ds.datasets[0]) {
         setActiveDatasetId(ds.datasets[0].id);
+      }
+      if (!userPickedModelRef.current && m.models.length > 0) {
+        const preferred =
+          st.tier === "cpu_only"
+            ? "dry_run"
+            : st.tier === "t4_16gb"
+              ? "zonos3_mini"
+              : "voxcpm2";
+        if (m.models.some((x) => x.id === preferred)) {
+          setSelectedModelId(preferred);
+        }
       }
     } catch (e: any) {
       notify(e.message, "err");
@@ -52,7 +69,7 @@ export default function App() {
     setJobEvents([]);
     unsubRef.current = api.subscribeJob(
       jobId,
-      (ev) => setJobEvents((prev) => [...prev, ev]),
+      (ev) => setJobEvents((prev) => [...prev.slice(-499), ev]),
       () => {
         setActiveJobId(null);
         setRefreshToken((n) => n + 1);
@@ -152,7 +169,7 @@ export default function App() {
           datasetId={activeDatasetId}
           models={models}
           selectedModelId={selectedModelId}
-          onSelectModel={setSelectedModelId}
+          onSelectModel={handleSelectModel}
           onModelsChanged={refreshAll}
           activeJobId={activeJobId}
           jobEvents={jobEvents}
@@ -165,6 +182,7 @@ export default function App() {
         <Step4Playground
           lang={lang}
           models={models}
+          activeDatasetId={activeDatasetId}
           selectedModelId={selectedModelId}
           onStatus={notify}
         />

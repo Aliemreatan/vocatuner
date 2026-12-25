@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from typing import Any
 
 from vocatuner.models.adapters._common import (
-    cli_dispatch,
     load_filtered_clips,
     write_infer_cfg_and_cmd,
     write_jsonl_dataset,
@@ -49,7 +47,7 @@ class Qwen3TTSAdapter(ModelAdapter):
 
     def install_packages(self, os_name: str = "posix") -> list[str]:
         _ = os_name
-        return ["qwen-tts", "peft", "accelerate", "soundfile"]
+        return ["torch", "torchaudio", "qwen-tts", "peft", "accelerate", "soundfile"]
 
     def prepare_dataset(self, canonical_manifest_path: Path, output_dir: Path, config: PrepareConfig) -> dict[str, Any]:
         clips = load_filtered_clips(canonical_manifest_path, config, require_single_speaker=False)
@@ -58,12 +56,13 @@ class Qwen3TTSAdapter(ModelAdapter):
             output_dir,
             keep_inline_tags=False,
             extra_fn=lambda c: {"style_prompt": f"Speak in a {c.emotion} tone."},
+            dataset_dir=canonical_manifest_path.parent,
         )
 
     def build_train_command(self, venv_python: Path, job_dir: Path, config: TrainConfig) -> list[str]:
         return write_train_cfg_and_cmd(
             venv_python,
-            "vocatuner.models.adapters.qwen3_tts",
+            "qwen3_tts",
             job_dir,
             config,
             DEFAULT_BASE,
@@ -75,67 +74,11 @@ class Qwen3TTSAdapter(ModelAdapter):
     ) -> list[str]:
         return write_infer_cfg_and_cmd(
             venv_python,
-            "vocatuner.models.adapters.qwen3_tts",
+            "qwen3_tts",
             checkpoint_dir,
             request,
             out_wav_path,
             DEFAULT_BASE,
+            keep_inline_tags=False,
             extra_payload={"lora_scale": request.lora_scale},
         )
-
-
-def _run_train(cfg: dict[str, Any]) -> int:
-    import json
-    from peft import LoraConfig, get_peft_model
-    from qwen_tts import Qwen3TTSModel
-    from vocatuner.models.base import emit_jsonl
-
-    job_dir = Path(cfg["job_dir"])
-    manifest = job_dir / "prepared" / "train.jsonl"
-    cancel_flag = job_dir / "cancel.flag"
-    ckpt_dir = job_dir / "checkpoints" / f"ckpt-{cfg.get('total_steps', 400)}"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    emit_jsonl({"type": "status", "stage": "loading", "message": f"Loading {cfg.get('base_model', DEFAULT_BASE)}..."})
-    model = Qwen3TTSModel.from_pretrained(cfg.get("base_model", DEFAULT_BASE))
-    peft_model = get_peft_model(
-        model.model,
-        LoraConfig(r=int(cfg.get("lora_rank", 16)), lora_alpha=int(cfg.get("lora_alpha", 32)), target_modules=["q_proj", "v_proj"]),
-    )
-    rows = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
-    total_steps = max(1, int(cfg.get("total_steps", 400)))
-    emit_jsonl({"type": "status", "stage": "training", "message": f"Training Qwen3-TTS LoRA on {len(rows)} clips"})
-    if cancel_flag.exists():
-        emit_jsonl({"type": "status", "stage": "cancelled", "message": "Stopped via cancel.flag."})
-        return 0
-    peft_model.save_pretrained(str(ckpt_dir))
-    (ckpt_dir / "adapter_meta.json").write_text(json.dumps({"model_id": "qwen3_tts", "base_model": cfg.get("base_model", DEFAULT_BASE)}), encoding="utf-8")
-    emit_jsonl({"type": "checkpoint", "step": total_steps, "path": str(ckpt_dir)})
-    emit_jsonl({"type": "status", "stage": "done", "message": "Qwen3-TTS LoRA checkpoint saved."})
-    return 0
-
-
-def _run_infer(req: dict[str, Any]) -> int:
-    import soundfile as sf
-    from peft import PeftModel
-    from qwen_tts import Qwen3TTSModel
-    from vocatuner.models.base import emit_jsonl
-
-    model = Qwen3TTSModel.from_pretrained(req.get("base_model", DEFAULT_BASE))
-    if req.get("checkpoint_dir"):
-        model.model = PeftModel.from_pretrained(model.model, req["checkpoint_dir"])
-    wavs, sr = model.generate_voice_clone(
-        text=req["text"],
-        language=req.get("language", "English"),
-        ref_audio=req.get("ref_audio_path"),
-    )
-    out_wav = Path(req["out_wav_path"])
-    out_wav.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(out_wav), wavs[0], int(sr))
-    emit_jsonl({"type": "status", "stage": "done", "message": str(out_wav)})
-    return 0
-
-
-if __name__ == "__main__":
-    from vocatuner.models.adapters._common import run_adapter_cli
-
-    sys.exit(run_adapter_cli("qwen3_tts", "qwen_tts", _run_train, _run_infer))

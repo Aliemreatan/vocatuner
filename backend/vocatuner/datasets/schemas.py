@@ -28,6 +28,9 @@ INLINE_TAGS: tuple[str, ...] = (
     "<gasp>",
 )
 
+ALLOWED_AUDIO_EXTS: set[str] = {".wav", ".mp3", ".flac", ".ogg", ".m4a"}
+ALLOWED_ARCHIVE_EXTS: set[str] = {".zip", ".tar.gz", ".tgz", ".tar"}
+
 LanguageMode = Literal["monolingual", "bilingual", "multilingual"]
 SpeakerMode = Literal["single", "multi"]
 EmotionLabel = Literal[
@@ -65,6 +68,16 @@ class DatasetUpdate(BaseModel):
     target_languages: list[str] | None = None
     speaker_mode: SpeakerMode | None = None
     default_speaker: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @field_validator("target_languages")
+    @classmethod
+    def normalize_optional_languages(cls, langs: list[str] | None) -> list[str] | None:
+        if langs is None:
+            return None
+        cleaned = [lang.strip().lower() for lang in langs if lang.strip()]
+        if not cleaned:
+            raise ValueError("At least one target language is required.")
+        return list(dict.fromkeys(cleaned))
 
 
 class DatasetRecord(BaseModel):

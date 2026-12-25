@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from typing import Any
 
 from vocatuner.models.adapters._common import (
-    cli_dispatch,
     load_filtered_clips,
     write_infer_cfg_and_cmd,
     write_ljspeech_csv,
@@ -49,16 +47,23 @@ class F5TTSAdapter(ModelAdapter):
 
     def install_packages(self, os_name: str = "posix") -> list[str]:
         _ = os_name
-        return ["f5-tts", "peft", "soundfile"]
+        return ["torch", "torchaudio", "f5-tts", "peft", "soundfile"]
 
     def prepare_dataset(self, canonical_manifest_path: Path, output_dir: Path, config: PrepareConfig) -> dict[str, Any]:
         clips = load_filtered_clips(canonical_manifest_path, config, require_single_speaker=False)
-        return write_ljspeech_csv(clips, output_dir, keep_inline_tags=False, include_lang_speaker=True)
+        return write_ljspeech_csv(
+            clips,
+            output_dir,
+            keep_inline_tags=False,
+            include_lang_speaker=True,
+            dataset_dir=canonical_manifest_path.parent,
+            materialize_wavs=True,
+        )
 
     def build_train_command(self, venv_python: Path, job_dir: Path, config: TrainConfig) -> list[str]:
         return write_train_cfg_and_cmd(
             venv_python,
-            "vocatuner.models.adapters.f5_tts",
+            "f5_tts",
             job_dir,
             config,
             DEFAULT_BASE,
@@ -70,61 +75,10 @@ class F5TTSAdapter(ModelAdapter):
     ) -> list[str]:
         return write_infer_cfg_and_cmd(
             venv_python,
-            "vocatuner.models.adapters.f5_tts",
+            "f5_tts",
             checkpoint_dir,
             request,
             out_wav_path,
             DEFAULT_BASE,
+            keep_inline_tags=False,
         )
-
-
-def _run_train(cfg: dict[str, Any]) -> int:
-    import json
-    from vocatuner.models.adapters._common import stream_subprocess_jsonl
-    from vocatuner.models.base import emit_jsonl
-
-    job_dir = Path(cfg["job_dir"])
-    ckpt_dir = job_dir / "checkpoints" / f"ckpt-{cfg.get('total_steps', 400)}"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    cancel_flag = job_dir / "cancel.flag"
-    emit_jsonl({"type": "status", "stage": "training", "message": "Launching F5-TTS finetune_cli..."})
-    rc = stream_subprocess_jsonl(
-        [
-            sys.executable, "-m", "f5_tts.train.finetune_cli",
-            "--exp_name", str(cfg.get("exp_name", "F5TTS_v1_Base")),
-            "--learning_rate", str(cfg.get("learning_rate", 1e-5)),
-            "--batch_size_per_gpu", str(cfg.get("batch_size", 2)),
-            "--save_per_updates", str(cfg.get("save_every", 100)),
-            "--epochs", str(max(1, int(cfg.get("total_steps", 400)) // 50)),
-            "--dataset_name", str(cfg.get("dataset_id", "custom")),
-        ],
-        cancel_flag=cancel_flag,
-    )
-    if rc == 0 and not cancel_flag.exists():
-        (ckpt_dir / "adapter_meta.json").write_text(json.dumps({"model_id": "f5_tts", "base_model": cfg.get("base_model", DEFAULT_BASE)}), encoding="utf-8")
-        emit_jsonl({"type": "checkpoint", "step": int(cfg.get("total_steps", 400)), "path": str(ckpt_dir)})
-        emit_jsonl({"type": "status", "stage": "done", "message": "F5-TTS fine-tuning completed."})
-    return rc
-
-
-def _run_infer(req: dict[str, Any]) -> int:
-    from f5_tts.api import F5TTS
-    from vocatuner.models.base import emit_jsonl
-
-    tts = F5TTS(ckpt_file=req.get("checkpoint_dir") or "")
-    out_wav = Path(req["out_wav_path"])
-    out_wav.parent.mkdir(parents=True, exist_ok=True)
-    tts.infer(
-        ref_file=req.get("ref_audio_path") or "",
-        ref_text="",
-        gen_text=req["text"],
-        file_wave=str(out_wav),
-    )
-    emit_jsonl({"type": "status", "stage": "done", "message": str(out_wav)})
-    return 0
-
-
-if __name__ == "__main__":
-    from vocatuner.models.adapters._common import run_adapter_cli
-
-    sys.exit(run_adapter_cli("f5_tts", "f5_tts", _run_train, _run_infer))

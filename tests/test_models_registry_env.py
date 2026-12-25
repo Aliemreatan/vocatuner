@@ -97,38 +97,158 @@ def test_custom_model_registered_and_resolved_from_store(tmp_path):
     assert adapter.spec.display_name == "Custom Turkish TTS"
     assert adapter.spec.default_base_checkpoint == "community/tr-tts"
     # Base model override flows into build_train_command config
-    cmd = adapter.build_train_command(tmp_path / "py", tmp_path / "job", TrainConfig(dataset_id="d1", model_id="custom_turkish_tts", job_dir=tmp_path / "job", base_model_override="other/repo"))
-    assert "other/repo" in " ".join(cmd) or (tmp_path / "job" / "train_config.json").exists()
+    import json
+
+    cmd = adapter.build_train_command(
+        tmp_path / "py",
+        tmp_path / "job",
+        TrainConfig(
+            dataset_id="d1",
+            model_id="custom_turkish_tts",
+            job_dir=tmp_path / "job",
+            base_model_override="other/repo",
+        ),
+    )
+    assert cmd[2] == "train"
+    train_cfg = json.loads((tmp_path / "job" / "train_config.json").read_text(encoding="utf-8"))
+    assert train_cfg["base_model"] == "other/repo"
 
 
-def test_uninstalled_adapter_cli_emits_dependency_missing(tmp_path):
+def test_clean_isolated_venv_runner_emits_dependency_missing(tmp_path):
     import json
     import subprocess
-    import sys
+    import venv
 
+    from vocatuner.models.registry import ModelRegistry
+
+    venv_dir = tmp_path / "clean_venv"
+    venv.create(venv_dir, with_pip=False)
+    from vocatuner.models.env_manager import resolve_venv_python
+
+    venv_py = resolve_venv_python(venv_dir)
     job_dir = tmp_path / "orph_job"
     job_dir.mkdir()
-    cfg = job_dir / "train_config.json"
-    cfg.write_text(json.dumps({"job_dir": str(job_dir), "base_model": "canopyai/orpheus-3b-0.1-pretrained"}), encoding="utf-8")
+    adapter = ModelRegistry().get_adapter("orpheus_3b")
+    cmd = adapter.build_train_command(
+        venv_py,
+        job_dir,
+        TrainConfig(dataset_id="d1", model_id="orpheus_3b", job_dir=job_dir),
+    )
+    # Must execute standalone script path, NOT host PYTHONPATH or -m vocatuner...
+    assert "-m" not in cmd
     proc = subprocess.run(
-        [sys.executable, "-m", "vocatuner.models.adapters.orpheus_3b", "train", "--config", str(cfg)],
+        cmd,
         capture_output=True,
         text=True,
         check=False,
+        env={"PATH": ""},
     )
     assert proc.returncode == 1
+    assert "ModuleNotFoundError" not in (proc.stdout + proc.stderr)
     events = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
     assert any(e.get("type") == "error" and e.get("code") == "DEPENDENCY_MISSING" for e in events)
 
 
-def test_write_backend_pth_handles_posix_and_windows(tmp_path):
-    from vocatuner.models.env_manager import _write_backend_pth
+def test_infer_strips_inline_tags_for_incompatible_models(tmp_path):
+    import json
 
-    posix_sp = tmp_path / "posix_venv" / "lib" / "python3.12" / "site-packages"
-    posix_sp.mkdir(parents=True)
-    win_sp = tmp_path / "win_venv" / "Lib" / "site-packages"
-    win_sp.mkdir(parents=True)
-    assert len(_write_backend_pth(tmp_path / "posix_venv", "/opt/vocatuner/backend")) == 1
-    assert (posix_sp / "vocatuner_backend.pth").read_text(encoding="utf-8").strip() == "/opt/vocatuner/backend"
-    assert len(_write_backend_pth(tmp_path / "win_venv", "C:\\vocatuner\\backend")) == 1
-    assert (win_sp / "vocatuner_backend.pth").read_text(encoding="utf-8").strip() == "C:\\vocatuner\\backend"
+    from vocatuner.models.base import InferRequest
+    from vocatuner.models.registry import ModelRegistry
+
+    reg = ModelRegistry()
+    req = InferRequest(model_id="xtts_v2", text="Merhaba <laugh> nasılsın? <sigh>", language="tr")
+
+    # Orpheus preserves tags
+    out_orph = tmp_path / "orph.wav"
+    reg.get_adapter("orpheus_3b").build_infer_command(tmp_path / "py", None, req.model_copy(update={"model_id": "orpheus_3b"}), out_orph)
+    assert "<laugh>" in json.loads(out_orph.with_suffix(".req.json").read_text(encoding="utf-8"))["text"]
+
+    # All 6 incompatible adapters strip tags at inference time
+    for mid in ("voxcpm2", "zonos3_mini", "qwen3_tts", "f5_tts", "xtts_v2", "piper_vits"):
+        out_wav = tmp_path / f"{mid}.wav"
+        reg.get_adapter(mid).build_infer_command(tmp_path / "py", None, req.model_copy(update={"model_id": mid}), out_wav)
+        infer_txt = json.loads(out_wav.with_suffix(".req.json").read_text(encoding="utf-8"))["text"]
+        assert "<laugh>" not in infer_txt and "<sigh>" not in infer_txt, f"tag leaked at infer in {mid}"
+
+
+def test_zero_clips_raises_value_error(tmp_path):
+    mp = tmp_path / "manifest.jsonl"
+    write_manifest(
+        [
+            ClipRecord(
+                id="c1",
+                dataset_id="d1",
+                audio_path="clips/c1.wav",
+                duration_sec=3.0,
+                sample_rate=22050,
+                text="bir",
+                language="tr",
+                emotion="neutral",
+                speaker="alice",
+            ),
+        ],
+        mp,
+    )
+    adapter = ModelRegistry().get_adapter("xtts_v2")
+    with pytest.raises(ValueError, match="alice|No enabled clips"):
+        adapter.prepare_dataset(mp, tmp_path / "out", PrepareConfig(dataset_id="d1", selected_speaker="nonexistent"))
+
+
+def test_orpheus_snac_7slot_offset_roundtrip():
+    import importlib.util
+    from pathlib import Path
+
+    runner_path = Path(__file__).resolve().parents[1] / "backend" / "vocatuner" / "runners" / "orpheus_3b.py"
+    spec = importlib.util.spec_from_file_location("orpheus_runner", runner_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    c0 = [10, 42]
+    c1 = [100, 200, 300, 400]
+    c2 = [1, 2, 3, 4, 5, 6, 7, 8]
+    encoded = mod.encode_snac_frames(c0, c1, c2)
+    assert len(encoded) == 14
+    d0, d1, d2 = mod.decode_snac_frames(encoded)
+    assert (d0, d1, d2) == (c0, c1, c2)
+
+
+def test_zonos3_runner_avoids_unsafe_pickle_load():
+    from pathlib import Path
+
+    runner_path = Path(__file__).resolve().parents[1] / "backend" / "vocatuner" / "runners" / "zonos3_mini.py"
+    src = runner_path.read_text(encoding="utf-8")
+    assert "allow_pickle=False" in src
+    if "torch.load(" in src:
+        assert "weights_only=True" in src
+
+
+def test_custom_command_template_safe_quoting_and_windows_paths(tmp_path):
+    from pathlib import Path
+
+    from vocatuner.models.adapters.custom import CustomModelAdapter
+    from vocatuner.models.base import InferRequest
+
+    adapter = CustomModelAdapter(
+        {
+            "id": "custom_cli",
+            "display_name": "Custom CLI",
+            "base_repo": "org/repo",
+            "adapter_type": "command_template",
+            "infer_command_template": '{python} infer.py --text {text} --out {out_wav} --lang {language}',
+        }
+    )
+    evil_text = "İstanbul'da --evil flag"
+    win_out = Path("C:\\Users\\Ali Emre\\data\\out.wav")
+    cmd = adapter.build_infer_command(
+        Path("C:\\Users\\Ali Emre\\.venv\\Scripts\\python.exe"),
+        None,
+        InferRequest(model_id="custom_cli", text=evil_text, language="tr"),
+        win_out,
+    )
+    # Must stay a single argv element for --text so quotes/flags cannot inject or crash shlex.split
+    idx = cmd.index("--text")
+    assert cmd[idx + 1] == evil_text
+    out_idx = cmd.index("--out")
+    assert str(win_out) == cmd[out_idx + 1]
+    assert "C:\\Users\\Ali Emre" in cmd[0]
+

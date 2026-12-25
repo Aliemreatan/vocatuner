@@ -1,4 +1,4 @@
-"""SSRF-safe direct audio URL and archive (.zip / .tar.gz) ingestion with zip-slip/symlink protection."""
+"""SSRF-safe direct audio URL and archive (.zip / .tar.gz) ingestion with zip-slip/symlink/bomb protection."""
 
 from __future__ import annotations
 
@@ -7,16 +7,28 @@ import re
 import socket
 import tarfile
 import urllib.parse
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Callable
 
 import httpx
 
-from vocatuner.datasets.schemas import URLImportRequest
+from vocatuner.datasets.schemas import ALLOWED_ARCHIVE_EXTS, ALLOWED_AUDIO_EXTS, URLImportRequest
 
-ALLOWED_AUDIO_EXTS = {".wav", ".mp3", ".flac", ".ogg", ".m4a"}
-ALLOWED_ARCHIVE_EXTS = {".zip", ".tar.gz", ".tgz", ".tar"}
+MAX_ARCHIVE_FILES = 5000
+MAX_ARCHIVE_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
+
+__all__ = [
+    "ALLOWED_AUDIO_EXTS",
+    "ALLOWED_ARCHIVE_EXTS",
+    "sanitize_filename",
+    "validate_public_url",
+    "safe_extract_zip",
+    "safe_extract_tar",
+    "detect_magic_type",
+    "import_from_url",
+]
 
 
 def sanitize_filename(filename: str) -> str:
@@ -27,7 +39,7 @@ def sanitize_filename(filename: str) -> str:
 
 
 def validate_public_url(url: str, allow_private: bool = False) -> None:
-    """Allow only http(s) URLs and block private/loopback/link-local targets unless opted out."""
+    """Allow only http(s) URLs and block non-global targets unless opted out."""
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}. Only http and https are allowed.")
@@ -37,7 +49,6 @@ def validate_public_url(url: str, allow_private: bool = False) -> None:
     if allow_private:
         return
 
-    # Reject literal IP shortcuts first
     try:
         ip = ipaddress.ip_address(host)
         _assert_public_ip(ip)
@@ -59,7 +70,9 @@ def validate_public_url(url: str, allow_private: bool = False) -> None:
 
 
 def _assert_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
-    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if not ip.is_global:
         raise ValueError(f"Blocked non-public target IP: {ip}")
 
 
@@ -72,47 +85,77 @@ def _is_within(base: Path, target: Path) -> bool:
 
 
 def safe_extract_zip(zip_path: Path, target_dir: Path) -> list[Path]:
-    """Extract a ZIP archive while blocking path traversal (zip-slip) and symlinks."""
+    """Validate all ZIP entries (no symlinks/traversal/bombs) before extracting any file."""
     target_dir = Path(target_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
     extracted: list[Path] = []
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        if len(infos) > MAX_ARCHIVE_FILES:
+            raise ValueError(f"Archive contains too many entries ({len(infos)} > {MAX_ARCHIVE_FILES}).")
+
+        total_bytes = 0
+        validated: list[tuple[zipfile.ZipInfo, Path]] = []
+        for info in infos:
             mode = (info.external_attr >> 16) & 0o170000
             if mode == 0o120000:
                 raise ValueError(f"Refusing to extract symlink from zip archive: {info.filename}")
-            member_path = Path(info.filename)
-            if member_path.is_absolute() or ".." in member_path.parts:
+            raw_name = info.filename.replace("\\", "/")
+            member_path = Path(raw_name)
+            if member_path.is_absolute() or ".." in member_path.parts or re.match(r"^[A-Za-z]:", raw_name):
                 raise ValueError(f"Blocked path traversal entry in zip archive: {info.filename}")
             dest = (target_dir / member_path).resolve()
             if not _is_within(target_dir, dest):
                 raise ValueError(f"Blocked zip-slip entry: {info.filename}")
+            total_bytes += max(0, int(info.file_size))
+            if total_bytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                raise ValueError("Archive uncompressed size exceeds safety limit.")
+            validated.append((info, dest))
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        written_bytes = 0
+        for info, dest in validated:
             if info.is_dir():
                 dest.mkdir(parents=True, exist_ok=True)
                 continue
             dest.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info, "r") as src, dest.open("wb") as dst:
                 while chunk := src.read(65536):
+                    written_bytes += len(chunk)
+                    if written_bytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                        raise ValueError("Archive expanded beyond safety limit.")
                     dst.write(chunk)
             extracted.append(dest)
     return extracted
 
 
 def safe_extract_tar(tar_path: Path, target_dir: Path) -> list[Path]:
-    """Extract a TAR/TAR.GZ archive while blocking traversal, symlinks, and hardlinks."""
+    """Validate all TAR/TAR.GZ entries (no symlinks/hardlinks/traversal/bombs) before extracting."""
     target_dir = Path(target_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
     extracted: list[Path] = []
     with tarfile.open(tar_path, "r:*") as tf:
-        for member in tf.getmembers():
+        members = tf.getmembers()
+        if len(members) > MAX_ARCHIVE_FILES:
+            raise ValueError(f"Archive contains too many entries ({len(members)} > {MAX_ARCHIVE_FILES}).")
+
+        total_bytes = 0
+        validated: list[tuple[tarfile.TarInfo, Path]] = []
+        for member in members:
             if member.issym() or member.islnk():
                 raise ValueError(f"Refusing to extract symlink or hardlink from tar archive: {member.name}")
-            member_path = Path(member.name)
-            if member_path.is_absolute() or ".." in member_path.parts:
+            raw_name = member.name.replace("\\", "/")
+            member_path = Path(raw_name)
+            if member_path.is_absolute() or ".." in member_path.parts or re.match(r"^[A-Za-z]:", raw_name):
                 raise ValueError(f"Blocked path traversal entry in tar archive: {member.name}")
             dest = (target_dir / member_path).resolve()
             if not _is_within(target_dir, dest):
                 raise ValueError(f"Blocked tar-slip entry: {member.name}")
+            total_bytes += max(0, int(member.size))
+            if total_bytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                raise ValueError("Archive uncompressed size exceeds safety limit.")
+            validated.append((member, dest))
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for member, dest in validated:
             if member.isdir():
                 dest.mkdir(parents=True, exist_ok=True)
                 continue
@@ -156,14 +199,16 @@ def import_from_url(
     max_bytes: int = 500 * 1024 * 1024,
     transport: httpx.BaseTransport | None = None,
     on_progress: Callable[[float, str], None] | None = None,
+    cancel_flag: Path | None = None,
 ) -> list[Path]:
     """Download a public direct audio file or archive into dataset_dir/raw safely."""
     validate_public_url(req.url, allow_private=allow_private)
     raw_dir = Path(dataset_dir) / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
 
+    run_tag = uuid.uuid4().hex[:8]
     url_name = sanitize_filename(urllib.parse.urlparse(req.url).path or "download.bin")
-    tmp_file = raw_dir / f".download_{url_name}"
+    tmp_file = raw_dir / f".download_{run_tag}_{url_name}"
     total = 0
     header = b""
 
@@ -177,8 +222,12 @@ def import_from_url(
             resp.raise_for_status()
             with tmp_file.open("wb") as out:
                 for chunk in resp.iter_bytes(chunk_size=65536):
-                    if not header:
-                        header = chunk[:32]
+                    if cancel_flag is not None and cancel_flag.exists():
+                        out.close()
+                        tmp_file.unlink(missing_ok=True)
+                        raise RuntimeError("URL import cancelled by user.")
+                    if len(header) < 32:
+                        header += chunk[: 32 - len(header)]
                     total += len(chunk)
                     if total > max_bytes:
                         out.close()
@@ -194,7 +243,7 @@ def import_from_url(
         raise ValueError("Unsupported file format or invalid magic bytes for audio/archive download.")
 
     if detected in (".zip", ".tar.gz"):
-        extract_dir = raw_dir / f"url_archive_{dataset_id}"
+        extract_dir = raw_dir / f"url_archive_{dataset_id}_{run_tag}"
         try:
             if detected == ".zip":
                 files = safe_extract_zip(tmp_file, extract_dir)
@@ -209,6 +258,8 @@ def import_from_url(
 
     final_name = url_name if url_name.lower().endswith(detected) else f"{Path(url_name).stem}{detected}"
     final_path = raw_dir / final_name
+    if final_path.exists():
+        final_path = raw_dir / f"{final_path.stem}_{run_tag}{final_path.suffix}"
     tmp_file.replace(final_path)
     if on_progress:
         on_progress(1.0, f"Saved {final_path.name}")

@@ -103,22 +103,24 @@ def install_model_env(
             _run_cmd([sys.executable, "-m", "venv", str(venv_dir)])
 
     if packages:
+        pip_extra: list[str] = []
+        wants_torch = any(p.split("==")[0].split(">=")[0].strip().lower() in ("torch", "torchaudio") for p in packages)
+        if wants_torch and shutil.which("nvidia-smi"):
+            pip_extra = ["--extra-index-url", "https://download.pytorch.org/whl/cu124"]
         if uv_bin:
-            _run_cmd([uv_bin, "pip", "install", "--python", str(venv_py), *packages])
+            _run_cmd([uv_bin, "pip", "install", "--python", str(venv_py), *pip_extra, *packages])
         else:
-            _run_cmd([str(venv_py), "-m", "pip", "install", "--upgrade", *packages])
+            _run_cmd([str(venv_py), "-m", "pip", "install", "--upgrade", *pip_extra, *packages])
 
-    # Ensure vocatuner package code is importable inside the isolated venv for adapter runners
-    repo_backend = str(Path(__file__).resolve().parents[2])
-    _write_backend_pth(venv_dir, repo_backend)
-    site_pth_flag = _ready_marker(envs_dir, model_id)
-    site_pth_flag.write_text(
+    # Standalone scripts under vocatuner/runners/ use stdlib only; no host site-packages .pth leak.
+    ready_file = _ready_marker(envs_dir, model_id)
+    ready_file.write_text(
         json.dumps(
             {
                 "model_id": model_id,
                 "packages": packages,
                 "os_name": os.name,
-                "backend_path": repo_backend,
+                "isolated": True,
                 "installed_at": datetime.now(timezone.utc).isoformat(),
             },
             indent=2,
@@ -129,15 +131,3 @@ def install_model_env(
         on_log(f"Environment ready for {model_id}.")
     return venv_py
 
-
-def _write_backend_pth(venv_dir: Path, repo_backend: str) -> list[Path]:
-    """Write vocatuner_backend.pth into any POSIX or Windows site-packages folder found in venv_dir."""
-    written: list[Path] = []
-    candidates = [venv_dir / "Lib" / "site-packages"]
-    candidates.extend(venv_dir.glob("lib/python*/site-packages"))
-    for sp in candidates:
-        if sp.is_dir():
-            pth_file = sp / "vocatuner_backend.pth"
-            pth_file.write_text(repo_backend + "\n", encoding="utf-8")
-            written.append(pth_file)
-    return written

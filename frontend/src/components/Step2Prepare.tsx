@@ -43,11 +43,17 @@ export const Step2Prepare: React.FC<Props> = ({ lang, datasetId, refreshToken, o
     }
   };
 
+  const updateClipLocal = (clipId: string, patch: Partial<ClipItem>) => {
+    setClips((prev) => prev.map((c) => (c.id === clipId ? { ...c, ...patch } : c)));
+  };
+
   const updateClip = async (clipId: string, patch: Record<string, any>) => {
     if (!datasetId) return;
     try {
       const updated = await api.patchClip(datasetId, clipId, patch);
       setClips((prev) => prev.map((c) => (c.id === clipId ? updated : c)));
+      const refreshed = await api.clips(datasetId);
+      setDiag(refreshed.diagnostics);
     } catch (e: any) {
       onStatus(e.message, "err");
     }
@@ -168,7 +174,8 @@ export const Step2Prepare: React.FC<Props> = ({ lang, datasetId, refreshToken, o
                   <span>Language</span>
                   <input
                     type="text"
-                    defaultValue={clip.language}
+                    value={clip.language}
+                    onChange={(e) => updateClipLocal(clip.id, { language: e.target.value })}
                     onBlur={(e) => updateClip(clip.id, { language: e.target.value })}
                   />
                 </label>
@@ -184,7 +191,8 @@ export const Step2Prepare: React.FC<Props> = ({ lang, datasetId, refreshToken, o
                   <span>Speaker</span>
                   <input
                     type="text"
-                    defaultValue={clip.speaker}
+                    value={clip.speaker}
+                    onChange={(e) => updateClipLocal(clip.id, { speaker: e.target.value })}
                     onBlur={(e) => updateClip(clip.id, { speaker: e.target.value })}
                   />
                 </label>
@@ -192,7 +200,8 @@ export const Step2Prepare: React.FC<Props> = ({ lang, datasetId, refreshToken, o
 
               <textarea
                 rows={2}
-                defaultValue={clip.text}
+                value={clip.text}
+                onChange={(e) => updateClipLocal(clip.id, { text: e.target.value })}
                 onBlur={(e) => updateClip(clip.id, { text: e.target.value })}
               />
               <div className="row">
@@ -201,7 +210,11 @@ export const Step2Prepare: React.FC<Props> = ({ lang, datasetId, refreshToken, o
                     key={tag}
                     type="button"
                     className="chip"
-                    onClick={() => updateClip(clip.id, { text: `${clip.text} ${tag}`.trim() })}
+                    onClick={() => {
+                      const nextText = `${clip.text} ${tag}`.trim();
+                      updateClipLocal(clip.id, { text: nextText });
+                      updateClip(clip.id, { text: nextText });
+                    }}
                   >
                     + {tag}
                   </button>

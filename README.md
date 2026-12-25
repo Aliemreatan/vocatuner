@@ -44,17 +44,17 @@ Key design principles:
 
 ---
 
-## Genel Bakis (Turkce)
+## Genel Bakış (Türkçe)
 
-**VocaTuner**, hem eski/klasik ve hafif hem de yeni nesil duygulu acik kaynak Text-to-Speech (TTS) modellerini kucuk ses verileriyle fine-tune ederek kendi sesinizi veya izinli baska sesleri klonlamanizi saglayan tasinabilir bir web studyosudur.
+**VocaTuner**, hem eski/klasik ve hafif hem de yeni nesil duygulu açık kaynak Text-to-Speech (TTS) modellerini küçük ses verileriyle fine-tune ederek kendi sesinizi veya izinli başka sesleri klonlamanızı sağlayan taşınabilir bir web stüdyosudur.
 
-- **Sifir on-indirme:** Kurulum sirasinda hicbir model agirligi veya agir Python ortami indirilmez. Her model yalnizca secildiginde kendi izole sanal ortamina (`uv`/venv) kurulur; kutuphane surumleri birbirini bozmaz.
-- **Google Colab ve yerel Windows destegi:** Tek hucreli Colab notebook'u, yerel Windows 10/11 icin `scripts\start_windows.bat` / `.ps1` baslaticilari ve Linux/RunPod/Docker kurulumu hazir gelir. Calisma zamaninda Node.js gerekmez.
-- **Turkce, Ingilizce ve cok dilli:** Tek dilli, iki dilli (or. TR + EN) ve cok dilli veri seti yonetimi, otomatik dil dagilim cubugu ve azinlik dil dengeleme (2x ust sinir) desteklenir.
-- **Tek ve coklu konusmaci:** Hem tek konusmacili hem cok konusmacili egitim desteklenir. Yalnizca tek konusmacili calisan Piper secildiginde arayuz sizden hedef konusmaci secmenizi ister.
-- **4 veri kaynagi:** Kilavuzlu mikrofon kaydi (TR, EN ve iki dilli okuma metinleri), yerel ses/ZIP yukleme, **Hugging Face streaming** (hazir Turkce/Ingilizce/duygulu veri setleri ve ozel repo ile sema onizleme), ve guvenli harici URL/arsiv indirme.
-- **Kullanici tarafindan model ekleme:** Mevcut modellerde `base_model_override` ile topluluk checkpoint'leri kullanabilir veya arayuzden kendi ozel HF/PEFT ya da CLI sablonlu modelinizi ekleyebilirsiniz.
-- **Canli izleme ve A/B test:** Canli loss grafigi, VRAM gostergesi, guvenli durdurma (`cancel.flag` + isletim sistemi sinyalleri), Taban Model vs Fine-Tune yan yana dinleme, kompakt checkpoint ZIP indir/ice aktar ve gizli (`private=true`) Hugging Face Hub yukleme.
+- **Sıfır ön-indirme:** Kurulum sırasında hiçbir model ağırlığı veya ağır Python ortamı indirilmez. Her model yalnızca seçildiğinde kendi izole sanal ortamına (`uv`/venv) kurulur; kütüphane sürümleri birbirini bozmaz.
+- **Google Colab ve yerel Windows desteği:** Tek hücreli Colab notebook'u, yerel Windows 10/11 için `scripts\start_windows.bat` / `.ps1` başlatıcıları ve Linux/RunPod/Docker kurulumu hazır gelir. Çalışma zamanında Node.js gerekmez.
+- **Türkçe, İngilizce ve çok dilli:** Tek dilli, iki dilli (ör. TR + EN) ve çok dilli veri seti yönetimi, otomatik dil dağılım çubuğu ve azınlık dil dengeleme (2x üst sınır) desteklenir.
+- **Tek ve çoklu konuşmacı:** Hem tek konuşmacılı hem çok konuşmacılı eğitim desteklenir. Yalnızca tek konuşmacılı çalışan Piper seçildiğinde arayüz sizden hedef konuşmacı seçmenizi ister.
+- **4 veri kaynağı:** Kılavuzlu mikrofon kaydı (TR, EN ve iki dilli okuma metinleri), yerel ses/ZIP yükleme, **Hugging Face streaming** (hazır Türkçe/İngilizce/duygulu veri setleri ve özel repo ile şema önizleme), ve güvenli harici URL/arşiv indirme.
+- **Kullanıcı tarafından model ekleme:** Mevcut modellerde `base_model_override` ile topluluk checkpoint'leri kullanabilir veya arayüzden kendi özel HF/PEFT ya da CLI şablonlu modelinizi ekleyebilirsiniz.
+- **Canlı izleme ve A/B test:** Canlı loss grafiği, VRAM göstergesi, güvenli durdurma (`cancel.flag` + işletim sistemi sinyalleri), Taban Model vs Fine-Tune yan yana dinleme, kompakt checkpoint ZIP indir/içe aktar ve gizli (`private=true`) Hugging Face Hub yükleme.
 
 ---
 
@@ -68,7 +68,7 @@ Zero weights are bundled. Environments and checkpoints download strictly on dema
 | `zonos3_mini` | ZONOS3-Mini (0.8B) | Modern Expressive | Apache-2.0 | Yes | 12 GB / 16 GB (T4) | native_fallback (pure PyTorch) | Yes | No | 22 langs incl. TR, EN |
 | `orpheus_3b` | Orpheus TTS 3B | Modern Expressive | Apache-2.0 | Yes | 14 GB / 24 GB (T4 4-bit) | native_fallback (PEFT + bitsandbytes) | Yes | Yes (`<laugh>`, `<sigh>`, etc.) | EN + multilingual / TR fine-tune |
 | `qwen3_tts` | Qwen3-TTS 1.7B Base | Modern Expressive | Apache-2.0 | Yes | 16 GB / 24 GB | native | Yes | No | 10 base langs (TR needs adaptation) |
-| `f5_tts` | F5-TTS (v1 Base) | Modern Expressive | MIT code / CC-BY-NC weights | No | 12 GB / 24 GB (T4) | native | Yes | No | EN, ZH + bilingual LoRA |
+| `f5_tts` | F5-TTS (v1 Base) | Modern Expressive | MIT code / CC-BY-NC weights | No | 12 GB / 24 GB (T4) | native | Yes | No | EN, ZH + bilingual (`finetune_cli`) |
 | `xtts_v2` | Coqui XTTS-v2 | Classic / Legacy | Coqui Public License | No | 12 GB / 16 GB (T4) | native | Yes | No | 17 native langs incl. TR, EN |
 | `piper_vits` | Piper (VITS) | Classic / Lightweight | GPL-3.0 | No (copyleft) | 8 GB train / CPU infer | native | No (single only) | No | Many via `espeak-ng` incl. TR, EN |
 | `dry_run` | Demo / Dry-Run Simulator | CPU Verification | MIT (Internal) | Yes | CPU only | native | Yes | Yes | Any (synthetic WAV test loop) |

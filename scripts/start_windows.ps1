@@ -28,9 +28,12 @@ if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
 }
 
 $VenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
-if (-not (Test-Path $VenvPy)) {
-    Write-Host "Creating virtual environment (.venv)..."
-    python -m venv .venv
+$VocaExe = Join-Path $RepoRoot ".venv\Scripts\vocatuner.exe"
+if (-not (Test-Path $VenvPy) -or -not (Test-Path $VocaExe)) {
+    Write-Host "Setting up virtual environment (.venv)..."
+    if (-not (Test-Path $VenvPy)) {
+        python -m venv .venv
+    }
     & $VenvPy -m pip install --upgrade pip
     & $VenvPy -m pip install -e ".[audio]"
 }
@@ -40,9 +43,9 @@ if ($NoAuth) {
     $ArgsList += "--no-auth"
     Start-Job -ScriptBlock { Start-Sleep -Seconds 2; Start-Process "http://127.0.0.1:$using:Port/" } | Out-Null
 } else {
-    $Token = -join ((48..57) + (97..122) | Get-Random -Count 24 | ForEach-Object {[char]$_})
+    $Token = (& $VenvPy -c "import secrets; print(secrets.token_urlsafe(24))").Trim()
     $ArgsList += @("--token", $Token)
     Start-Job -ScriptBlock { Start-Sleep -Seconds 2; Start-Process "http://127.0.0.1:$using:Port/?token=$using:Token" } | Out-Null
 }
 
-& (Join-Path $RepoRoot ".venv\Scripts\vocatuner.exe") @ArgsList
+& $VocaExe @ArgsList

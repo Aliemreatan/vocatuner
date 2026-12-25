@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -11,8 +12,8 @@ from pathlib import Path
 
 import soundfile as sf
 
-from vocatuner.datasets.ingest_url import ALLOWED_AUDIO_EXTS, safe_extract_zip, sanitize_filename
-from vocatuner.datasets.schemas import CANONICAL_EMOTIONS, ClipRecord
+from vocatuner.datasets.ingest_url import _is_within, safe_extract_zip, sanitize_filename
+from vocatuner.datasets.schemas import ALLOWED_AUDIO_EXTS, CANONICAL_EMOTIONS, ClipRecord
 
 
 def save_raw_audio(dataset_dir: Path, filename: str, content: bytes) -> Path:
@@ -29,6 +30,23 @@ def save_raw_audio(dataset_dir: Path, filename: str, content: bytes) -> Path:
     return target
 
 
+def _transcode_to_wav(src_path: Path, dst_wav: Path) -> None:
+    if shutil.which("ffmpeg"):
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-i", str(src_path), "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(dst_wav)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise ValueError(f"ffmpeg failed to convert audio clip: {proc.stderr[-300:]}")
+        return
+    data, sr = sf.read(str(src_path), dtype="float32")
+    if data.ndim > 1:
+        data = data.mean(axis=1)
+    sf.write(str(dst_wav), data, sr, subtype="PCM_16")
+
+
 def save_recorded_clip(
     dataset_dir: Path,
     dataset_id: str,
@@ -39,27 +57,16 @@ def save_recorded_clip(
     emotion: str,
     speaker: str,
 ) -> ClipRecord:
-    """Save a browser-recorded clip, convert to mono PCM WAV if ffmpeg is present, and return ClipRecord."""
+    """Convert browser-recorded audio in a temp dir so raw/ is never polluted or duplicated."""
     clips_dir = Path(dataset_dir) / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)
     clip_id = f"clip_{uuid.uuid4().hex[:8]}"
-    safe_in = save_raw_audio(dataset_dir, filename, content)
     out_wav = clips_dir / f"{clip_id}.wav"
 
-    if shutil.which("ffmpeg"):
-        proc = subprocess.run(
-            ["ffmpeg", "-y", "-i", str(safe_in), "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(out_wav)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise ValueError(f"ffmpeg failed to convert recorded clip: {proc.stderr[-300:]}")
-    else:
-        data, sr = sf.read(str(safe_in), dtype="float32")
-        if data.ndim > 1:
-            data = data.mean(axis=1)
-        sf.write(str(out_wav), data, sr, subtype="PCM_16")
+    with tempfile.TemporaryDirectory() as tmp:
+        safe_in = Path(tmp) / sanitize_filename(filename)
+        safe_in.write_bytes(content)
+        _transcode_to_wav(safe_in, out_wav)
 
     info = sf.info(str(out_wav))
     norm_emotion = emotion if emotion in CANONICAL_EMOTIONS else "neutral"
@@ -78,6 +85,29 @@ def save_recorded_clip(
     )
 
 
+def _is_safe_rel_ref(ref: str) -> bool:
+    normalized = ref.replace("\\", "/").strip()
+    if not normalized or re.match(r"^[A-Za-z]:", normalized):
+        return False
+    p = Path(normalized)
+    return not p.is_absolute() and ".." not in p.parts
+
+
+def _copy_audio_and_probe(src_audio: Path, dst_stem_path: Path) -> tuple[Path, sf.SoundFile]:
+    ext = src_audio.suffix.lower()
+    dst = dst_stem_path.with_suffix(ext)
+    try:
+        shutil.copy2(src_audio, dst)
+        info = sf.info(str(dst))
+        return dst, info
+    except Exception:
+        wav_dst = dst_stem_path.with_suffix(".wav")
+        _transcode_to_wav(src_audio, wav_dst)
+        dst.unlink(missing_ok=True)
+        info = sf.info(str(wav_dst))
+        return wav_dst, info
+
+
 def import_ready_archive(
     dataset_dir: Path,
     zip_bytes: bytes,
@@ -85,7 +115,7 @@ def import_ready_archive(
     default_speaker: str = "speaker_1",
     dataset_id: str = "dataset",
 ) -> list[ClipRecord]:
-    """Import a pre-labeled LJSpeech (metadata.csv + wavs/) or manifest.jsonl ZIP archive."""
+    """Import a pre-labeled LJSpeech (metadata.csv + wavs/) or manifest.jsonl ZIP archive safely."""
     clips_dir = Path(dataset_dir) / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)
     results: list[ClipRecord] = []
@@ -94,7 +124,7 @@ def import_ready_archive(
         tmp_root = Path(tmp)
         zp = tmp_root / "ready.zip"
         zp.write_bytes(zip_bytes)
-        extract_dir = tmp_root / "extracted"
+        extract_dir = (tmp_root / "extracted").resolve()
         files = safe_extract_zip(zp, extract_dir)
 
         manifest_file = next((f for f in files if f.name == "manifest.jsonl"), None)
@@ -105,16 +135,16 @@ def import_ready_archive(
                 if not line.strip():
                     continue
                 row = json.loads(line)
-                rel_audio = Path(str(row.get("audio_path", "")))
-                if rel_audio.is_absolute() or ".." in rel_audio.parts:
+                raw_ref = str(row.get("audio_path", ""))
+                if not _is_safe_rel_ref(raw_ref):
                     continue
-                src_audio = (manifest_file.parent / rel_audio).resolve()
-                if not src_audio.exists() or src_audio.suffix.lower() not in ALLOWED_AUDIO_EXTS:
+                src_audio = (manifest_file.parent / raw_ref.replace("\\", "/")).resolve()
+                if not _is_within(extract_dir, src_audio) or not src_audio.is_file():
+                    continue
+                if src_audio.suffix.lower() not in ALLOWED_AUDIO_EXTS:
                     continue
                 clip_id = sanitize_filename(str(row.get("id") or f"clip_{idx:04d}")).replace(".", "_")
-                dst = clips_dir / f"{clip_id}{src_audio.suffix.lower()}"
-                shutil.copy2(src_audio, dst)
-                info = sf.info(str(dst))
+                dst, info = _copy_audio_and_probe(src_audio, clips_dir / clip_id)
                 emo = str(row.get("emotion", "neutral"))
                 results.append(
                     ClipRecord(
@@ -139,21 +169,31 @@ def import_ready_archive(
                     continue
                 parts = [p.strip() for p in line.split("|")]
                 key = parts[0]
+                if not _is_safe_rel_ref(key):
+                    continue
+                norm_key = key.replace("\\", "/")
                 text = parts[2] if len(parts) >= 3 and parts[2] else parts[1]
                 speaker = parts[3] if len(parts) >= 4 and parts[3] else default_speaker
                 lang = parts[4] if len(parts) >= 5 and parts[4] else default_language
                 candidate_paths = [
-                    metadata_file.parent / "wavs" / f"{key}.wav",
-                    metadata_file.parent / "wavs" / key,
-                    metadata_file.parent / f"{key}.wav",
+                    metadata_file.parent / "wavs" / f"{norm_key}.wav",
+                    metadata_file.parent / "wavs" / norm_key,
+                    metadata_file.parent / f"{norm_key}.wav",
                 ]
-                src_audio = next((p for p in candidate_paths if p.exists()), None)
+                src_audio = None
+                for cand in candidate_paths:
+                    resolved = cand.resolve()
+                    if (
+                        _is_within(extract_dir, resolved)
+                        and resolved.is_file()
+                        and resolved.suffix.lower() in ALLOWED_AUDIO_EXTS
+                    ):
+                        src_audio = resolved
+                        break
                 if src_audio is None:
                     continue
                 clip_id = f"clip_{idx:04d}_{sanitize_filename(key).replace('.', '_')}"
-                dst = clips_dir / f"{clip_id}.wav"
-                shutil.copy2(src_audio, dst)
-                info = sf.info(str(dst))
+                dst, info = _copy_audio_and_probe(src_audio, clips_dir / clip_id)
                 results.append(
                     ClipRecord(
                         id=clip_id,
@@ -171,7 +211,6 @@ def import_ready_archive(
                 )
             return results
 
-        # Fallback: archive of raw audio files without metadata
         for f in files:
             if f.suffix.lower() in ALLOWED_AUDIO_EXTS:
                 save_raw_audio(dataset_dir, f.name, f.read_bytes())

@@ -176,3 +176,58 @@ def test_ready_ljspeech_zip_import(tmp_path, tiny_wav_bytes):
     assert len(clips) == 1
     assert clips[0].text == "Merhaba dünya"
     assert clips[0].language == "tr"
+
+
+def test_metadata_csv_path_traversal_blocked(tmp_path, tiny_wav_bytes):
+    secret = tmp_path / "secret.wav"
+    secret.write_bytes(tiny_wav_bytes)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("metadata.csv", f"{secret.resolve()}|secret|secret\n")
+    clips = import_ready_archive(tmp_path / "ds", buf.getvalue(), default_language="tr", default_speaker="user")
+    assert clips == []
+    clips_dir = tmp_path / "ds" / "clips"
+    assert not any(clips_dir.iterdir()) if clips_dir.exists() else True
+
+
+def test_url_blocks_cgnat_and_ipv4_mapped_ssrf():
+    for bad in ("http://100.64.0.1/a.wav", "http://100.100.100.200/latest", "http://[::ffff:127.0.0.1]/a.wav"):
+        with pytest.raises(ValueError, match="non-public"):
+            validate_public_url(bad, allow_private=False)
+
+
+def test_safe_extract_zip_leaves_no_partial_files_on_failure(tmp_path):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("good.txt", "hello")
+        zf.writestr("../escape.txt", "evil")
+    zp = tmp_path / "mixed.zip"
+    zp.write_bytes(buf.getvalue())
+    out = tmp_path / "extract_out"
+    with pytest.raises(ValueError):
+        safe_extract_zip(zp, out)
+    assert not (out / "good.txt").exists()
+    assert not (tmp_path / "escape.txt").exists()
+
+
+def test_hf_streaming_stops_at_max_scanned_rows(tmp_path):
+    sr = 16000
+    arr = np.zeros(sr * 2, dtype=np.float32)
+    scanned = 0
+
+    def fake_loader(*args, streaming=False, **kwargs):
+        nonlocal scanned
+        for i in range(10000):
+            scanned += 1
+            yield {"audio": {"array": arr, "sampling_rate": sr}, "text": f"row {i}", "speaker": "other"}
+
+    clips = import_hf_dataset(
+        tmp_path,
+        "d1",
+        HFImportRequest(repo_id="org/ds", max_clips=5, speaker_col="speaker", speaker_value="missing"),
+        loader=fake_loader,
+        max_scanned_rows=50,
+    )
+    assert clips == []
+    assert scanned <= 51
+

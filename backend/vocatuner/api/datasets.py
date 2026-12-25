@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import mimetypes
 import shutil
+import zipfile
 from pathlib import Path
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
@@ -20,7 +22,7 @@ from vocatuner.datasets.ingest_upload import (
     save_raw_audio,
     save_recorded_clip,
 )
-from vocatuner.datasets.ingest_url import import_from_url
+from vocatuner.datasets.ingest_url import _is_within, import_from_url, validate_public_url
 from vocatuner.datasets.preprocess import (
     compute_diagnostics,
     preprocess_dataset,
@@ -120,14 +122,15 @@ async def upload_files(
         fname = up.filename or "audio.wav"
         if fname.lower().endswith(".zip"):
             try:
-                clips = import_ready_archive(
+                clips = await asyncio.to_thread(
+                    import_ready_archive,
                     ds_dir,
                     content,
-                    default_language=ds.target_languages[0],
-                    default_speaker=ds.default_speaker,
-                    dataset_id=dataset_id,
+                    ds.target_languages[0],
+                    ds.default_speaker,
+                    dataset_id,
                 )
-            except ValueError as exc:
+            except (ValueError, zipfile.BadZipFile) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             for c in clips:
                 request.app.state.store.upsert_clip(c)
@@ -135,7 +138,7 @@ async def upload_files(
             if clips:
                 write_manifest(request.app.state.store.list_clips(dataset_id), ds_dir / "manifest.jsonl")
         else:
-            p = save_raw_audio(ds_dir, fname, content)
+            p = await asyncio.to_thread(save_raw_audio, ds_dir, fname, content)
             saved_raw.append(p.name)
 
     return {"saved_raw": saved_raw, "imported_clips": imported_clips}
@@ -175,13 +178,21 @@ async def record_clip(
 
 @router.post("/datasets/{dataset_id}/import-hf", status_code=202)
 async def import_hf(dataset_id: str, payload: HFImportRequest, request: Request) -> dict:
-    _require_dataset(request, dataset_id)
+    ds = _require_dataset(request, dataset_id)
     ds_dir = _dataset_dir(request, dataset_id)
     store = request.app.state.store
     jm = request.app.state.job_manager
 
+    # Apply dataset defaults when request omitted explicit values
+    eff_payload = payload.model_copy(
+        update={
+            "default_language": payload.default_language or ds.target_languages[0],
+            "default_speaker": payload.default_speaker or ds.default_speaker,
+        }
+    )
+
     # Do not store hf_token inside job payload
-    safe_payload = payload.model_dump(exclude={"hf_token"})
+    safe_payload = eff_payload.model_dump(exclude={"hf_token"})
     safe_payload["dataset_id"] = dataset_id
 
     async def _run(ctx) -> None:
@@ -194,7 +205,15 @@ async def import_hf(dataset_id: str, payload: HFImportRequest, request: Request)
                 loop,
             ).result(timeout=5.0)
 
-        clips = await asyncio.to_thread(import_hf_dataset, ds_dir, dataset_id, payload, None, _prog)
+        clips = await asyncio.to_thread(
+            import_hf_dataset,
+            ds_dir,
+            dataset_id,
+            eff_payload,
+            None,
+            _prog,
+            ctx.cancel_flag,
+        )
         for c in clips:
             store.upsert_clip(c)
         write_manifest(store.list_clips(dataset_id), ds_dir / "manifest.jsonl")
@@ -209,6 +228,12 @@ async def import_url(dataset_id: str, payload: URLImportRequest, request: Reques
     ds_dir = _dataset_dir(request, dataset_id)
     settings = request.app.state.settings
     jm = request.app.state.job_manager
+
+    # Validate upfront so SSRF/scheme errors fail fast with HTTP 400 instead of 202
+    try:
+        await asyncio.to_thread(validate_public_url, payload.url, settings.allow_private_urls)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     async def _run(ctx) -> None:
         loop = asyncio.get_running_loop()
@@ -229,6 +254,7 @@ async def import_url(dataset_id: str, payload: URLImportRequest, request: Reques
             settings.max_download_bytes,
             None,
             _prog,
+            ctx.cancel_flag,
         )
 
     job = await jm.submit_io_job("import_url", {**payload.model_dump(), "dataset_id": dataset_id}, _run)
@@ -264,6 +290,7 @@ async def run_preprocess(dataset_id: str, payload: PreprocessRequest, request: R
             payload.skip_whisper,
             payload.whisper_model,
             _prog,
+            ctx.cancel_flag,
         )
         store.replace_clips(dataset_id, clips)
 
@@ -299,7 +326,9 @@ async def clip_audio(dataset_id: str, clip_id: str, request: Request) -> FileRes
     clip = request.app.state.store.get_clip(dataset_id, clip_id)
     if not clip:
         raise HTTPException(status_code=404, detail=f"Clip '{clip_id}' not found.")
-    audio_file = (_dataset_dir(request, dataset_id) / clip.audio_path).resolve()
-    if not audio_file.exists():
+    ds_dir = _dataset_dir(request, dataset_id)
+    audio_file = (ds_dir / clip.audio_path).resolve()
+    if not _is_within(ds_dir, audio_file) or not audio_file.is_file():
         raise HTTPException(status_code=404, detail="Audio file not found on disk.")
-    return FileResponse(str(audio_file), media_type="audio/wav")
+    mime, _ = mimetypes.guess_type(str(audio_file))
+    return FileResponse(str(audio_file), media_type=mime or "audio/wav")

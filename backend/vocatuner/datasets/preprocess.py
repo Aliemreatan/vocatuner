@@ -14,8 +14,7 @@ from typing import Any, Callable
 import numpy as np
 import soundfile as sf
 
-from vocatuner.datasets.ingest_url import ALLOWED_AUDIO_EXTS
-from vocatuner.datasets.schemas import ClipRecord
+from vocatuner.datasets.schemas import ALLOWED_AUDIO_EXTS, ClipRecord
 
 
 def compute_rms_dbfs(samples: np.ndarray) -> float:
@@ -309,41 +308,58 @@ def preprocess_dataset(
     skip_whisper: bool = False,
     whisper_model: str | None = None,
     on_progress: Callable[[float, str], None] | None = None,
+    cancel_flag: Path | None = None,
 ) -> list[ClipRecord]:
     """Normalize raw audio, split with energy VAD, optionally transcribe, flag quality, and write manifest.jsonl."""
     dataset_dir = Path(dataset_dir)
     raw_dir = dataset_dir / "raw"
+    raw_done_dir = dataset_dir / "raw_processed"
     clips_dir = dataset_dir / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)
     default_lang = target_languages[0] if target_languages else "tr"
 
+    raw_files = sorted(
+        p for p in (raw_dir.rglob("*") if raw_dir.exists() else []) if p.is_file() and p.suffix.lower() in ALLOWED_AUDIO_EXTS
+    )
+    needs_transcription = bool(raw_files) or any(not (c.text or "").strip() for c in (existing_clips or []))
+
     active_transcriber = transcriber
-    if active_transcriber is None and not skip_whisper:
+    if active_transcriber is None and not skip_whisper and needs_transcription:
         try:
             active_transcriber = _make_whisper_transcriber(whisper_model)
-        except RuntimeError:
+        except RuntimeError as exc:
             active_transcriber = None
+            if on_progress:
+                on_progress(0.05, f"WARNING: Auto-transcription disabled: {exc}")
 
     prepared: list[ClipRecord] = []
+    seen_ids: set[str] = set()
 
-    # First normalize/flag any already-imported clips (e.g., HF streaming or LJSpeech ZIP)
+    # First normalize/flag any already-imported clips (e.g., HF streaming, recorded mic, or LJSpeech ZIP)
     for clip in existing_clips or []:
+        if cancel_flag is not None and cancel_flag.exists():
+            raise RuntimeError("Preprocessing cancelled by user.")
         src = dataset_dir / clip.audio_path
         if not src.exists():
             continue
         samples, sr = _load_mono_wav(src)
         samples = normalize_waveform(trim_silence(samples, sr))
-        out_path = dataset_dir / clip.audio_path
+        out_rel = f"clips/{clip.id}.wav"
+        out_path = dataset_dir / out_rel
         sf.write(str(out_path), samples, sr, subtype="PCM_16")
+        if src.resolve() != out_path.resolve() and src.parent == clips_dir:
+            src.unlink(missing_ok=True)
         dur = round(float(samples.size) / float(sr), 2)
         text = clip.text
         lang = clip.language
         if not text and active_transcriber is not None:
             text, lang = active_transcriber(out_path)
         flags = compute_quality_flags(dur, text, compute_rms_dbfs(samples))
+        seen_ids.add(clip.id)
         prepared.append(
             clip.model_copy(
                 update={
+                    "audio_path": out_rel,
                     "duration_sec": dur,
                     "sample_rate": sr,
                     "text": text,
@@ -353,18 +369,22 @@ def preprocess_dataset(
             )
         )
 
-    # Next segment any raw audio files uploaded or downloaded
-    raw_files = sorted(
-        p for p in (raw_dir.rglob("*") if raw_dir.exists() else []) if p.is_file() and p.suffix.lower() in ALLOWED_AUDIO_EXTS
-    )
+    # Next segment any raw audio files uploaded or downloaded, moving each to raw_processed/ after success
+    seq = len(prepared) + 1
     for file_idx, raw_file in enumerate(raw_files, start=1):
+        if cancel_flag is not None and cancel_flag.exists():
+            raise RuntimeError("Preprocessing cancelled by user.")
         samples, sr = _load_mono_wav(raw_file)
         segments = split_audio_energy_vad(samples, sr)
-        for seg_idx, (start, end) in enumerate(segments, start=1):
+        for start, end in segments:
             seg = normalize_waveform(trim_silence(samples[start:end], sr))
             if seg.size == 0:
                 continue
-            clip_id = f"clip_{len(prepared) + 1:04d}"
+            while f"clip_{seq:04d}" in seen_ids:
+                seq += 1
+            clip_id = f"clip_{seq:04d}"
+            seen_ids.add(clip_id)
+            seq += 1
             out_wav = clips_dir / f"{clip_id}.wav"
             sf.write(str(out_wav), seg, sr, subtype="PCM_16")
             dur = round(float(seg.size) / float(sr), 2)
@@ -388,6 +408,10 @@ def preprocess_dataset(
                     quality_flags=flags,
                 )
             )
+        rel_raw = raw_file.relative_to(raw_dir)
+        dst_raw = raw_done_dir / rel_raw
+        dst_raw.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(raw_file), str(dst_raw))
         if on_progress:
             on_progress(file_idx / max(len(raw_files), 1), f"Processed {raw_file.name}")
 

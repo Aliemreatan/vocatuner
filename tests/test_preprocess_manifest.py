@@ -96,3 +96,55 @@ def test_preprocess_dataset_runs_with_injected_transcriber(tmp_path, tiny_wav_by
     assert out_wav.exists()
     info = sf.info(str(out_wav))
     assert info.channels == 1
+
+
+def test_record_clip_and_repeated_preprocess_no_duplication(tmp_path, tiny_wav_bytes):
+    from vocatuner.datasets.ingest_upload import save_recorded_clip
+
+    rec = save_recorded_clip(tmp_path, "d1", "mic.wav", tiny_wav_bytes, "Selam", "tr", "neutral", "s1")
+    assert not any((tmp_path / "raw").glob("*")) if (tmp_path / "raw").exists() else True
+
+    run1 = preprocess_dataset(
+        tmp_path,
+        dataset_id="d1",
+        target_languages=["tr"],
+        default_speaker="s1",
+        existing_clips=[rec],
+        skip_whisper=True,
+    )
+    assert len(run1) == 1
+    run2 = preprocess_dataset(
+        tmp_path,
+        dataset_id="d1",
+        target_languages=["tr"],
+        default_speaker="s1",
+        existing_clips=run1,
+        skip_whisper=True,
+    )
+    assert len(run2) == 1
+    assert run2[0].id == rec.id
+
+
+def test_preprocess_normalizes_non_wav_clip_to_wav(tmp_path):
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir(parents=True)
+    sr = 24000
+    tone = (0.2 * np.sin(2 * np.pi * 300 * np.arange(sr * 2) / sr)).astype(np.float32)
+    flac_path = clips_dir / "c_flac.flac"
+    sf.write(str(flac_path), tone, sr, format="FLAC")
+    clip = ClipRecord(
+        id="c_flac",
+        dataset_id="d1",
+        audio_path="clips/c_flac.flac",
+        duration_sec=2.0,
+        sample_rate=sr,
+        text="Merhaba",
+        language="tr",
+        emotion="neutral",
+        speaker="s1",
+    )
+    out = preprocess_dataset(tmp_path, "d1", ["tr"], existing_clips=[clip], skip_whisper=True)
+    assert len(out) == 1
+    assert out[0].audio_path == "clips/c_flac.wav"
+    assert (tmp_path / "clips" / "c_flac.wav").exists()
+

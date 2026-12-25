@@ -150,14 +150,41 @@ def inspect_hf_dataset(
     }
 
 
+def _extract_audio_array(audio_obj: Any) -> tuple[np.ndarray, int] | None:
+    if isinstance(audio_obj, dict) and audio_obj.get("array") is not None and audio_obj.get("sampling_rate"):
+        arr = np.asarray(audio_obj["array"], dtype=np.float32)
+        sr = int(audio_obj["sampling_rate"])
+        if arr.size == 0 or sr <= 0:
+            return None
+        if arr.ndim > 1:
+            arr = arr.mean(axis=-1 if arr.shape[-1] <= 8 else 0)
+        return arr, sr
+    if hasattr(audio_obj, "get_all_samples"):
+        decoded = audio_obj.get_all_samples()
+        data = getattr(decoded, "data", None)
+        sr = int(getattr(decoded, "sample_rate", 0))
+        if data is None or sr <= 0:
+            return None
+        arr = data.cpu().numpy() if hasattr(data, "cpu") else np.asarray(data)
+        arr = arr.astype(np.float32)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=0 if arr.shape[0] <= 8 else -1)
+        if arr.size == 0:
+            return None
+        return arr, sr
+    return None
+
+
 def import_hf_dataset(
     dataset_dir: Path,
     dataset_id: str,
     req: HFImportRequest,
     loader: Callable[..., Any] | None = None,
     on_progress: Callable[[float, str], None] | None = None,
+    cancel_flag: Path | None = None,
+    max_scanned_rows: int | None = None,
 ) -> list[ClipRecord]:
-    """Stream rows from Hugging Face, saving mono WAV clips until max_clips or max_minutes is reached."""
+    """Stream rows from Hugging Face, saving mono WAV clips until max_clips, max_minutes, or scan cap is reached."""
     load_fn = loader or _default_streaming_loader
     stream = load_fn(
         req.repo_id,
@@ -169,37 +196,49 @@ def import_hf_dataset(
     clips_dir = Path(dataset_dir) / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)
     max_sec = req.max_minutes * 60.0
+    scan_limit = max_scanned_rows if max_scanned_rows is not None else max(req.max_clips * 20, 5000)
     total_sec = 0.0
+    scanned = 0
+    speaker_col = req.speaker_col
     clips: list[ClipRecord] = []
 
     for row in stream:
+        if cancel_flag is not None and cancel_flag.exists():
+            raise RuntimeError("Hugging Face import cancelled by user.")
         if len(clips) >= req.max_clips or total_sec >= max_sec:
+            break
+        scanned += 1
+        if scanned > scan_limit:
+            if on_progress:
+                on_progress(1.0, f"Stopped after scanning {scan_limit} rows ({len(clips)} matched).")
             break
         if not isinstance(row, dict):
             continue
 
-        audio_obj = row.get(req.audio_col)
-        text_val = row.get(req.text_col)
-        if not isinstance(audio_obj, dict) or audio_obj.get("array") is None or not audio_obj.get("sampling_rate"):
+        if req.speaker_value and not speaker_col:
+            detected = detect_columns(row)
+            if not detected.get("speaker_col"):
+                raise ValueError("speaker_value filter was specified, but no speaker column was found in the dataset.")
+            speaker_col = detected["speaker_col"]
+
+        audio_parsed = None
+        try:
+            audio_parsed = _extract_audio_array(row.get(req.audio_col))
+        except Exception:
             continue
+        if audio_parsed is None:
+            continue
+        arr, sr = audio_parsed
+
+        text_val = row.get(req.text_col)
         text = str(text_val).strip() if text_val is not None else ""
         if not text:
             continue
 
-        spk = str(row.get(req.speaker_col)).strip() if req.speaker_col and row.get(req.speaker_col) is not None else req.default_speaker
+        spk = str(row.get(speaker_col)).strip() if speaker_col and row.get(speaker_col) is not None else req.default_speaker
         if not spk:
             spk = req.default_speaker
         if req.speaker_value and spk != req.speaker_value:
-            continue
-
-        try:
-            arr = np.asarray(audio_obj["array"], dtype=np.float32)
-            sr = int(audio_obj["sampling_rate"])
-            if arr.size == 0 or sr <= 0:
-                continue
-            if arr.ndim > 1:
-                arr = arr.mean(axis=-1 if arr.shape[-1] <= 8 else 0)
-        except Exception:
             continue
 
         dur = float(arr.size) / float(sr)

@@ -39,12 +39,14 @@ export const Step1Sources: React.FC<Props> = ({
 
   const [presets, setPresets] = useState<HFPreset[]>([]);
   const [hfRepo, setHfRepo] = useState("atasoglu/turkish-emotional-speech-11h");
+  const [hfConfigName, setHfConfigName] = useState("");
   const [hfSplit, setHfSplit] = useState("train");
   const [hfAudioCol, setHfAudioCol] = useState("audio");
   const [hfTextCol, setHfTextCol] = useState("text");
   const [hfSpeakerCol, setHfSpeakerCol] = useState("");
   const [hfSpeakerValue, setHfSpeakerValue] = useState("");
   const [hfLangCol, setHfLangCol] = useState("");
+  const [hfEmotionCol, setHfEmotionCol] = useState("");
   const [hfMaxClips, setHfMaxClips] = useState(200);
   const [hfMaxMin, setHfMaxMin] = useState(15);
   const [hfToken, setHfToken] = useState("");
@@ -57,6 +59,7 @@ export const Step1Sources: React.FC<Props> = ({
     api.hfPresets().then((r) => setPresets(r.presets)).catch(() => {});
   }, []);
 
+  const activeDs = datasets.find((d) => d.id === activeDatasetId);
   const currentDeck = prompts[promptDeck] || [];
   const currentPrompt = currentDeck[promptIdx % Math.max(currentDeck.length, 1)];
 
@@ -103,7 +106,7 @@ export const Step1Sources: React.FC<Props> = ({
             text: currentPrompt?.text || "",
             language: currentPrompt?.language === "tr-en" ? "tr" : currentPrompt?.language || "tr",
             emotion: currentPrompt?.emotion || "neutral",
-            speaker: "speaker_1",
+            speaker: activeDs?.default_speaker || "speaker_1",
           });
           await onDatasetsChanged();
           setPromptIdx((i) => i + 1);
@@ -137,13 +140,19 @@ export const Step1Sources: React.FC<Props> = ({
 
   const inspectHF = async () => {
     try {
-      const info = await api.hfInspect({ repo_id: hfRepo, split: hfSplit, hf_token: hfToken || null });
+      const info = await api.hfInspect({
+        repo_id: hfRepo,
+        config_name: hfConfigName.trim() || null,
+        split: hfSplit,
+        hf_token: hfToken || null,
+      });
       setHfSchema(info);
       const sug = info.suggested_columns || {};
       if (sug.audio_col) setHfAudioCol(sug.audio_col);
       if (sug.text_col) setHfTextCol(sug.text_col);
       if (sug.speaker_col) setHfSpeakerCol(sug.speaker_col);
       if (sug.lang_col) setHfLangCol(sug.lang_col);
+      if (sug.emotion_col) setHfEmotionCol(sug.emotion_col);
       onStatus(lang === "tr" ? "Hugging Face şeması okundu." : "Hugging Face schema inspected.");
     } catch (e: any) {
       onStatus(e.message, "err");
@@ -155,15 +164,22 @@ export const Step1Sources: React.FC<Props> = ({
       onStatus(lang === "tr" ? "Önce bir veri seti oluşturun." : "Create a dataset first.", "warn");
       return;
     }
+    const presetMatch = presets.find((p) => p.repo_id === hfRepo.trim());
+    const defaultLang = presetMatch?.languages?.[0] || activeDs?.target_languages?.[0] || "tr";
+    const defaultSpk = activeDs?.default_speaker || "speaker_1";
     try {
       const res = await api.importHF(activeDatasetId, {
         repo_id: hfRepo,
+        config_name: hfConfigName.trim() || null,
         split: hfSplit,
         audio_col: hfAudioCol,
         text_col: hfTextCol,
         speaker_col: hfSpeakerCol || null,
         speaker_value: hfSpeakerValue || null,
         lang_col: hfLangCol || null,
+        emotion_col: hfEmotionCol || null,
+        default_language: defaultLang,
+        default_speaker: defaultSpk,
         max_clips: hfMaxClips,
         max_minutes: hfMaxMin,
         hf_token: hfToken || null,
@@ -314,8 +330,16 @@ export const Step1Sources: React.FC<Props> = ({
                 <input type="text" value={hfSplit} onChange={(e) => setHfSplit(e.target.value)} />
               </label>
               <label className="field">
+                <span>Config Name (optional)</span>
+                <input type="text" placeholder="default" value={hfConfigName} onChange={(e) => setHfConfigName(e.target.value)} />
+              </label>
+              <label className="field">
                 <span>Language Column</span>
                 <input type="text" value={hfLangCol} onChange={(e) => setHfLangCol(e.target.value)} />
+              </label>
+              <label className="field">
+                <span>Emotion Column</span>
+                <input type="text" placeholder="emotion" value={hfEmotionCol} onChange={(e) => setHfEmotionCol(e.target.value)} />
               </label>
               <label className="field">
                 <span>HF Token (optional, never saved)</span>

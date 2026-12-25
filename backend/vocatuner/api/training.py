@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
+import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +15,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
+from vocatuner.datasets.ingest_url import _is_within
 from vocatuner.jobs.manager import GPUConflictError
 from vocatuner.models.base import InferRequest, PrepareConfig, TrainConfig
 from vocatuner.models.env_manager import is_env_ready, resolve_venv_python
@@ -67,10 +71,10 @@ async def start_train(payload: TrainRequest, request: Request) -> dict:
         target_languages=ds.target_languages,
     )
 
-    # Validate upfront before queuing (catches piper_vits multi-speaker mismatch immediately with 422!)
-    tmp_prep = settings.data_dir / "datasets" / ds.id / "_validate_prep"
+    # Validate upfront inside a temporary directory (catches zero-clip and piper_vits multi-speaker mismatch with 422)
     try:
-        prep_meta = adapter.prepare_dataset(manifest_path, tmp_prep, prep_cfg)
+        with tempfile.TemporaryDirectory() as tmp:
+            prep_meta = await asyncio.to_thread(adapter.prepare_dataset, manifest_path, Path(tmp), prep_cfg)
     except ValueError as exc:
         speakers = sorted({c.speaker for c in store.list_clips(ds.id) if c.enabled})
         raise HTTPException(
@@ -80,7 +84,7 @@ async def start_train(payload: TrainRequest, request: Request) -> dict:
 
     async def _run(ctx) -> None:
         prepared_dir = ctx.job_dir / "prepared"
-        info = adapter.prepare_dataset(manifest_path, prepared_dir, prep_cfg)
+        info = await asyncio.to_thread(adapter.prepare_dataset, manifest_path, prepared_dir, prep_cfg)
         tcfg = TrainConfig(
             dataset_id=ds.id,
             model_id=payload.model_id,
@@ -168,7 +172,7 @@ async def list_checkpoints(request: Request) -> dict:
 @router.get("/checkpoints/{checkpoint_id}/download")
 async def download_checkpoint(checkpoint_id: str, request: Request) -> FileResponse:
     try:
-        zpath = request.app.state.job_manager.export_checkpoint_zip(checkpoint_id)
+        zpath = await asyncio.to_thread(request.app.state.job_manager.export_checkpoint_zip, checkpoint_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except FileNotFoundError as exc:
@@ -185,8 +189,8 @@ async def import_checkpoint(
 ) -> dict:
     content = await file.read()
     try:
-        ckpt = request.app.state.job_manager.import_checkpoint_zip(content, model_id=model_id, name=name)
-    except ValueError as exc:
+        ckpt = await asyncio.to_thread(request.app.state.job_manager.import_checkpoint_zip, content, model_id, name)
+    except (ValueError, zipfile.BadZipFile) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return ckpt.model_dump()
 
@@ -194,16 +198,19 @@ async def import_checkpoint(
 @router.post("/checkpoints/{checkpoint_id}/push-hf")
 async def push_checkpoint_hf(checkpoint_id: str, payload: PushHFRequest, request: Request) -> dict:
     try:
-        url = request.app.state.job_manager.push_checkpoint_to_hf(
-            checkpoint_id=checkpoint_id,
-            repo_id=payload.repo_id,
-            hf_token=payload.hf_token,
-            private=payload.private,
+        url = await asyncio.to_thread(
+            request.app.state.job_manager.push_checkpoint_to_hf,
+            checkpoint_id,
+            payload.repo_id,
+            payload.hf_token,
+            payload.private,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Hugging Face upload failed: {exc}") from exc
     return {"repo_url": url, "private": payload.private}
 
 
@@ -212,6 +219,7 @@ async def synthesize(payload: InferRequest, request: Request) -> dict:
     store = request.app.state.store
     reg = request.app.state.registry
     jm = request.app.state.job_manager
+    datasets_root = request.app.state.settings.data_dir / "datasets"
     try:
         adapter = reg.get_adapter(payload.model_id)
     except KeyError as exc:
@@ -222,16 +230,29 @@ async def synthesize(payload: InferRequest, request: Request) -> dict:
         ckpt = store.get_checkpoint(payload.checkpoint_id)
         if not ckpt:
             raise HTTPException(status_code=404, detail=f"Checkpoint '{payload.checkpoint_id}' not found.")
+        if ckpt.model_id != payload.model_id:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Checkpoint '{payload.checkpoint_id}' belongs to model '{ckpt.model_id}', not '{payload.model_id}'.",
+            )
         ckpt_dir = Path(ckpt.path)
 
-    # Resolve reference clip path if provided
-    ref_audio_path = payload.ref_audio_path
+    # Resolve reference clip path safely within data_dir/datasets
+    ref_audio_path: str | None = None
     if payload.ref_clip_id:
         for ds in store.list_datasets():
             clip = store.get_clip(ds.id, payload.ref_clip_id)
             if clip:
-                ref_audio_path = str(request.app.state.settings.data_dir / "datasets" / ds.id / clip.audio_path)
+                cand = (datasets_root / ds.id / clip.audio_path).resolve()
+                if _is_within(datasets_root, cand) and cand.is_file():
+                    ref_audio_path = str(cand)
                 break
+    elif payload.ref_audio_path:
+        cand = Path(payload.ref_audio_path).resolve()
+        if not _is_within(datasets_root, cand):
+            raise HTTPException(status_code=400, detail="ref_audio_path must point inside VocaTuner datasets directory.")
+        ref_audio_path = str(cand)
+
     infer_req = payload.model_copy(update={"ref_audio_path": ref_audio_path})
 
     try:

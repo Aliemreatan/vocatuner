@@ -16,7 +16,7 @@ router = APIRouter()
 @router.get("/system/status")
 async def system_status(request: Request) -> dict:
     settings = request.app.state.settings
-    hw = probe_hardware(settings.data_dir, runtime_env=settings.runtime_env)
+    hw = await asyncio.to_thread(probe_hardware, settings.data_dir, runtime_env=settings.runtime_env)
     jm = request.app.state.job_manager
     return {
         **hw.model_dump(),
@@ -30,7 +30,7 @@ async def system_status(request: Request) -> dict:
 @router.get("/models")
 async def list_models(request: Request) -> dict:
     settings = request.app.state.settings
-    hw = probe_hardware(settings.data_dir, runtime_env=settings.runtime_env)
+    hw = await asyncio.to_thread(probe_hardware, settings.data_dir, runtime_env=settings.runtime_env)
     reg = request.app.state.registry
     return {
         "models": reg.list_models(os_name=hw.os_name, vram_tier=hw.tier, envs_dir=settings.envs_dir),

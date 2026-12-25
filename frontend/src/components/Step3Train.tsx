@@ -36,11 +36,18 @@ export const Step3Train: React.FC<Props> = ({
   const [preset, setPreset] = useState("quick");
   const [baseOverride, setBaseOverride] = useState("");
   const [selectedSpeaker, setSelectedSpeaker] = useState("");
+  const [datasetSpeakers, setDatasetSpeakers] = useState<string[]>([]);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [totalSteps, setTotalSteps] = useState(20);
-  const [saveEvery, setSaveEvery] = useState(10);
+  const [advancedDirty, setAdvancedDirty] = useState(false);
+  const [totalSteps, setTotalSteps] = useState(200);
+  const [saveEvery, setSaveEvery] = useState(50);
   const [lr, setLr] = useState(0.0001);
   const [loraRank, setLoraRank] = useState(16);
+  const [loraAlpha, setLoraAlpha] = useState(32);
+  const [batchSize, setBatchSize] = useState(2);
+  const [gradAccum, setGradAccum] = useState(4);
+  const [quantization, setQuantization] = useState("auto");
+  const [resumeFrom, setResumeFrom] = useState("");
   const [bilingualBalance, setBilingualBalance] = useState(true);
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -48,6 +55,8 @@ export const Step3Train: React.FC<Props> = ({
   const [cmName, setCmName] = useState("My Custom TTS");
   const [cmRepo, setCmRepo] = useState("org/custom-tts-checkpoint");
   const [cmType, setCmType] = useState<"hf_peft" | "command_template">("hf_peft");
+  const [cmTrainTmpl, setCmTrainTmpl] = useState("{python} train.py --model {base_model} --job-dir {job_dir}");
+  const [cmInferTmpl, setCmInferTmpl] = useState("{python} infer.py --ckpt {checkpoint_dir} --text {text} --out {out_wav}");
   const [cmLicense, setCmLicense] = useState("Apache-2.0");
   const [cmCommercial, setCmCommercial] = useState(true);
   const [cmLangs, setCmLangs] = useState("tr, en");
@@ -72,13 +81,45 @@ export const Step3Train: React.FC<Props> = ({
     }
   }, []);
 
+  useEffect(() => {
+    if (!datasetId) {
+      setDatasetSpeakers([]);
+      return;
+    }
+    api.clips(datasetId).then((res) => {
+      setDatasetSpeakers(Object.keys(res.diagnostics?.speakers || {}));
+    }).catch(() => setDatasetSpeakers([]));
+  }, [datasetId]);
+
+  const activeModel = models.find((m) => m.id === selectedModelId) || models[0];
+  const presetKeys = activeModel ? Object.keys(activeModel.presets || {}) : ["quick"];
+
+  useEffect(() => {
+    if (!activeModel) return;
+    const keys = Object.keys(activeModel.presets || {});
+    const effPreset = keys.includes(preset) ? preset : (keys[0] || "quick");
+    if (effPreset !== preset) {
+      setPreset(effPreset);
+      return;
+    }
+    const p = activeModel.presets?.[effPreset] || {};
+    setTotalSteps(Number(p.total_steps ?? 200));
+    setSaveEvery(Number(p.save_every ?? 50));
+    setLr(Number(p.learning_rate ?? 0.0001));
+    setLoraRank(Number(p.lora_rank ?? 16));
+    setLoraAlpha(Number(p.lora_alpha ?? 32));
+    setBatchSize(Number(p.batch_size ?? 2));
+    setGradAccum(Number(p.grad_accum ?? 4));
+    setQuantization(String(p.quantization ?? "auto"));
+    setAdvancedDirty(false);
+  }, [activeModel?.id, preset]);
+
   const filtered = models.filter((m) => {
     if (commercialOnly && !m.commercial_ok) return false;
     if (categoryFilter !== "all" && m.category !== categoryFilter) return false;
     return true;
   });
 
-  const activeModel = models.find((m) => m.id === selectedModelId) || models[0];
   const metrics = jobEvents.filter((e) => e.type === "metric" && typeof e.loss === "number");
   const latestMetric = metrics[metrics.length - 1];
 
@@ -91,10 +132,32 @@ export const Step3Train: React.FC<Props> = ({
     }
   };
 
+  const handleDeleteCustom = async (modelId: string) => {
+    try {
+      await api.deleteCustomModel(modelId);
+      await onModelsChanged();
+      if (selectedModelId === modelId) onSelectModel("dry_run");
+      onStatus(lang === "tr" ? "Özel model silindi." : "Custom model removed.");
+    } catch (e: any) {
+      onStatus(e.message, "err");
+    }
+  };
+
   const handleTrain = async () => {
     if (!datasetId) {
       onStatus(lang === "tr" ? "Önce Adım 1'de bir veri seti oluşturun." : "Create a dataset in Step 1 first.", "warn");
       return;
+    }
+    const adv: Record<string, any> = { bilingual_balance: bilingualBalance };
+    if (advancedDirty) {
+      adv.total_steps = totalSteps;
+      adv.save_every = saveEvery;
+      adv.learning_rate = lr;
+      adv.lora_rank = loraRank;
+      adv.lora_alpha = loraAlpha;
+      adv.batch_size = batchSize;
+      adv.grad_accum = gradAccum;
+      adv.quantization = quantization;
     }
     try {
       const res = await api.startTrain({
@@ -103,13 +166,8 @@ export const Step3Train: React.FC<Props> = ({
         preset,
         base_model_override: baseOverride.trim() || null,
         selected_speaker: selectedSpeaker.trim() || null,
-        advanced_config: {
-          total_steps: totalSteps,
-          save_every: saveEvery,
-          learning_rate: lr,
-          lora_rank: loraRank,
-          bilingual_balance: bilingualBalance,
-        },
+        resume_from_checkpoint: resumeFrom.trim() || null,
+        advanced_config: adv,
       });
       onJobStarted(res.job_id, `Train ${selectedModelId}`);
     } catch (e: any) {
@@ -120,7 +178,7 @@ export const Step3Train: React.FC<Props> = ({
   const handleAddCustom = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await api.createCustomModel({
+      const payload: Record<string, any> = {
         id: cmId.trim(),
         display_name: cmName.trim(),
         base_repo: cmRepo.trim(),
@@ -128,7 +186,12 @@ export const Step3Train: React.FC<Props> = ({
         license: cmLicense.trim(),
         commercial_ok: cmCommercial,
         languages: cmLangs.split(",").map((s) => s.trim()).filter(Boolean),
-      });
+      };
+      if (cmType === "command_template") {
+        payload.train_command_template = cmTrainTmpl.trim() || null;
+        payload.infer_command_template = cmInferTmpl.trim() || null;
+      }
+      await api.createCustomModel(payload);
       await onModelsChanged();
       dialogRef.current?.close();
       onSelectModel(cmId.trim());
@@ -189,8 +252,11 @@ export const Step3Train: React.FC<Props> = ({
           {filtered.map((m) => (
             <div
               key={m.id}
+              role="button"
+              tabIndex={0}
               className={`model-card ${selectedModelId === m.id ? "selected" : ""}`}
               onClick={() => onSelectModel(m.id)}
+              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") onSelectModel(m.id); }}
             >
               <div className="between">
                 <h3>{m.display_name}</h3>
@@ -207,19 +273,32 @@ export const Step3Train: React.FC<Props> = ({
                 <span className="pill">{m.windows_support === "native" ? "Win Native" : "Win Fallback"}</span>
                 {!m.supports_multi_speaker && <span className="pill amber">Single-Spk</span>}
               </div>
-              {!m.installed && (
-                <button
-                  type="button"
-                  className="secondary"
-                  style={{ marginTop: 4 }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleInstall(m.id);
-                  }}
-                >
-                  {t.prepareEnv}
-                </button>
-              )}
+              <div className="row" style={{ marginTop: 4 }}>
+                {!m.installed && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleInstall(m.id);
+                    }}
+                  >
+                    {t.prepareEnv}
+                  </button>
+                )}
+                {m.category === "custom" && (
+                  <button
+                    type="button"
+                    className="danger"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleDeleteCustom(m.id);
+                    }}
+                  >
+                    {lang === "tr" ? "Sil" : "Delete"}
+                  </button>
+                )}
+              </div>
             </div>
           ))}
         </div>
@@ -254,8 +333,9 @@ export const Step3Train: React.FC<Props> = ({
             <label className="field">
               <span>Preset</span>
               <select value={preset} onChange={(e) => setPreset(e.target.value)}>
-                <option value="quick">Quick</option>
-                <option value="quality">Quality</option>
+                {presetKeys.map((k) => (
+                  <option key={k} value={k}>{k.charAt(0).toUpperCase() + k.slice(1)}</option>
+                ))}
               </select>
             </label>
             <label className="field">
@@ -265,7 +345,16 @@ export const Step3Train: React.FC<Props> = ({
             {!activeModel.supports_multi_speaker && (
               <label className="field">
                 <span>{t.selectedSpeakerPiper}</span>
-                <input type="text" placeholder="speaker_1" value={selectedSpeaker} onChange={(e) => setSelectedSpeaker(e.target.value)} />
+                {datasetSpeakers.length > 0 ? (
+                  <select value={selectedSpeaker} onChange={(e) => setSelectedSpeaker(e.target.value)}>
+                    <option value="">{lang === "tr" ? "Seçiniz..." : "Choose speaker..."}</option>
+                    {datasetSpeakers.map((spk) => (
+                      <option key={spk} value={spk}>{spk}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <input type="text" placeholder="speaker_1" value={selectedSpeaker} onChange={(e) => setSelectedSpeaker(e.target.value)} />
+                )}
               </label>
             )}
           </div>
@@ -274,19 +363,43 @@ export const Step3Train: React.FC<Props> = ({
             <div className="grid-3" style={{ marginTop: 14, paddingTop: 14, borderTop: "1px solid var(--border)" }}>
               <label className="field">
                 <span>Total Steps</span>
-                <input type="number" min={1} max={10000} value={totalSteps} onChange={(e) => setTotalSteps(Number(e.target.value))} />
+                <input type="number" min={1} max={10000} value={totalSteps} onChange={(e) => { setTotalSteps(Number(e.target.value)); setAdvancedDirty(true); }} />
               </label>
               <label className="field">
                 <span>Save Every</span>
-                <input type="number" min={1} max={2000} value={saveEvery} onChange={(e) => setSaveEvery(Number(e.target.value))} />
+                <input type="number" min={1} max={2000} value={saveEvery} onChange={(e) => { setSaveEvery(Number(e.target.value)); setAdvancedDirty(true); }} />
               </label>
               <label className="field">
                 <span>Learning Rate</span>
-                <input type="number" step="0.00001" value={lr} onChange={(e) => setLr(Number(e.target.value))} />
+                <input type="number" step="0.00001" value={lr} onChange={(e) => { setLr(Number(e.target.value)); setAdvancedDirty(true); }} />
               </label>
               <label className="field">
                 <span>LoRA Rank</span>
-                <input type="number" min={4} max={128} value={loraRank} onChange={(e) => setLoraRank(Number(e.target.value))} />
+                <input type="number" min={4} max={128} value={loraRank} onChange={(e) => { setLoraRank(Number(e.target.value)); setAdvancedDirty(true); }} />
+              </label>
+              <label className="field">
+                <span>LoRA Alpha</span>
+                <input type="number" min={4} max={256} value={loraAlpha} onChange={(e) => { setLoraAlpha(Number(e.target.value)); setAdvancedDirty(true); }} />
+              </label>
+              <label className="field">
+                <span>Batch Size</span>
+                <input type="number" min={1} max={64} value={batchSize} onChange={(e) => { setBatchSize(Number(e.target.value)); setAdvancedDirty(true); }} />
+              </label>
+              <label className="field">
+                <span>Grad Accum</span>
+                <input type="number" min={1} max={64} value={gradAccum} onChange={(e) => { setGradAccum(Number(e.target.value)); setAdvancedDirty(true); }} />
+              </label>
+              <label className="field">
+                <span>Quantization</span>
+                <select value={quantization} onChange={(e) => { setQuantization(e.target.value); setAdvancedDirty(true); }}>
+                  <option value="auto">Auto</option>
+                  <option value="4bit">4-bit</option>
+                  <option value="16bit">16-bit</option>
+                </select>
+              </label>
+              <label className="field">
+                <span>Resume Checkpoint Path</span>
+                <input type="text" placeholder="optional" value={resumeFrom} onChange={(e) => setResumeFrom(e.target.value)} />
               </label>
               <label className="row" style={{ alignSelf: "end", fontSize: "0.85rem" }}>
                 <input type="checkbox" checked={bilingualBalance} onChange={(e) => setBilingualBalance(e.target.checked)} />
@@ -365,6 +478,18 @@ export const Step3Train: React.FC<Props> = ({
               <input type="text" value={cmLicense} onChange={(e) => setCmLicense(e.target.value)} />
             </label>
           </div>
+          {cmType === "command_template" && (
+            <>
+              <label className="field">
+                <span>Train Command Template</span>
+                <input type="text" value={cmTrainTmpl} onChange={(e) => setCmTrainTmpl(e.target.value)} />
+              </label>
+              <label className="field">
+                <span>Infer Command Template</span>
+                <input type="text" value={cmInferTmpl} onChange={(e) => setCmInferTmpl(e.target.value)} />
+              </label>
+            </>
+          )}
           <label className="field">
             <span>Languages (comma-separated)</span>
             <input type="text" value={cmLangs} onChange={(e) => setCmLangs(e.target.value)} />

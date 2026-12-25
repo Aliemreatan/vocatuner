@@ -67,12 +67,11 @@ class DryRunAdapter(ModelAdapter):
         output_dir: Path,
         config: PrepareConfig,
     ) -> dict[str, Any]:
+        from vocatuner.models.adapters._common import load_filtered_clips
+
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
-        clips = [c for c in read_manifest(canonical_manifest_path, config.dataset_id) if c.enabled]
-        if config.selected_speaker:
-            clips = [c for c in clips if c.speaker == config.selected_speaker]
-        clips = balance_bilingual_clips(clips, enabled=config.bilingual_balance, max_oversample=config.max_oversample)
+        clips = load_filtered_clips(canonical_manifest_path, config, require_single_speaker=False)
         out_manifest = output_dir / "train.jsonl"
         lines = [json.dumps(c.model_dump(exclude={"dataset_id"}), ensure_ascii=False) for c in clips]
         out_manifest.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
@@ -81,6 +80,8 @@ class DryRunAdapter(ModelAdapter):
         return {"clip_count": len(clips), "speakers": speakers, "languages": languages, "manifest": str(out_manifest)}
 
     def build_train_command(self, venv_python: Path, job_dir: Path, config: TrainConfig) -> list[str]:
+        from vocatuner.runners import RUNNER_DIR
+
         cfg_file = Path(job_dir) / "dry_run_train_cfg.json"
         cfg_file.write_text(
             json.dumps(
@@ -93,7 +94,7 @@ class DryRunAdapter(ModelAdapter):
             ),
             encoding="utf-8",
         )
-        return [str(venv_python), "-m", "vocatuner.models.adapters.dry_run", "train", "--config", str(cfg_file)]
+        return [str(venv_python), str(RUNNER_DIR / "dry_run.py"), "train", "--config", str(cfg_file)]
 
     def build_infer_command(
         self,
@@ -102,6 +103,8 @@ class DryRunAdapter(ModelAdapter):
         request: InferRequest,
         out_wav_path: Path,
     ) -> list[str]:
+        from vocatuner.runners import RUNNER_DIR
+
         req_file = Path(out_wav_path).with_suffix(".req.json")
         req_file.parent.mkdir(parents=True, exist_ok=True)
         req_file.write_text(
@@ -117,7 +120,7 @@ class DryRunAdapter(ModelAdapter):
             ),
             encoding="utf-8",
         )
-        return [str(venv_python), "-m", "vocatuner.models.adapters.dry_run", "infer", "--request", str(req_file)]
+        return [str(venv_python), str(RUNNER_DIR / "dry_run.py"), "infer", "--request", str(req_file)]
 
 
 def _run_train(config_path: Path) -> int:
