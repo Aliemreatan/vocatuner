@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+
+# Execution scratch & local data
+.superpowers/
+studio.db
+studio.db-wal
+studio.db-shm
+envs/
+tmp/
+.env
+*.local
+
+# Audio & model artifacts (never commit weights or user audio)
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.webm
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.onnx
+*.onnx.json
+!docs/assets/*.png
+
+# Frontend build deps (compiled bundle in backend/vocatuner/static/ IS tracked)
+frontend/node_modules/
+frontend/.vite/

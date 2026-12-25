@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vocatuner"
+version = "0.1.0"
+description = "Portable open-source TTS fine-tuning and voice cloning studio for Google Colab, Windows, and Linux."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10,<3.13"
+authors = [{name = "Aliemreatan"}]
+dependencies = [
+    "fastapi>=0.111.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.7.0",
+    "httpx>=0.27.0",
+    "soundfile>=0.12.1",
+    "numpy>=1.26.0",
+    "huggingface_hub>=0.24.0",
+    "python-multipart>=0.0.9",
+    "sse-starlette>=2.1.0",
+]
+
+[project.optional-dependencies]
+audio = [
+    "faster-whisper>=1.0.0",
+    "datasets>=2.20.0",
+]
+dev = [
+    "pytest>=8.2.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[project.scripts]
+vocatuner = "vocatuner.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["backend"]
+
+[tool.setuptools.package-data]
+vocatuner = ["static/**/*", "static/*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["backend"]
+testpaths = ["tests"]
+asyncio_mode = "auto"
