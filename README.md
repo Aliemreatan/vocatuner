@@ -12,6 +12,12 @@
   Supports classic lightweight engines and modern expressive multilingual models across monolingual, bilingual (such as Turkish + English), and multilingual workflows, for both single-speaker and multi-speaker voice datasets.
 </p>
 
+<p align="center">
+  <a href="https://colab.research.google.com/github/Aliemreatan/vocatuner/blob/main/notebooks/colab_launcher.ipynb">
+    <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab" />
+  </a>
+</p>
+
 ---
 
 ## Interface Preview
@@ -103,6 +109,8 @@ Inline paralinguistic tags (`<laugh>`, `<chuckle>`, `<sigh>`, `<cough>`, `<sniff
 ## Quick Start
 
 ### 1. Google Colab (Recommended Free/Cloud GPU)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Aliemreatan/vocatuner/blob/main/notebooks/colab_launcher.ipynb)
 
 Open [`notebooks/colab_launcher.ipynb`](notebooks/colab_launcher.ipynb) in Google Colab and run its 3 cells in order:
 
