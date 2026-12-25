@@ -81,5 +81,51 @@ class XTTSv2Adapter(ModelAdapter):
         )
 
 
+def _run_train(cfg: dict[str, Any]) -> int:
+    import json
+    from TTS.tts.configs.xtts_config import XttsConfig
+    from vocatuner.models.adapters._common import stream_subprocess_jsonl
+    from vocatuner.models.base import emit_jsonl
+
+    job_dir = Path(cfg["job_dir"])
+    ckpt_dir = job_dir / "checkpoints" / f"ckpt-{cfg.get('total_steps', 300)}"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    cancel_flag = job_dir / "cancel.flag"
+    _ = XttsConfig()
+    emit_jsonl({"type": "status", "stage": "training", "message": f"Starting XTTS-v2 GPT SFT ({cfg.get('base_model', DEFAULT_BASE)})"})
+    rc = stream_subprocess_jsonl(
+        [
+            sys.executable, "-m", "TTS.bin.train_tts",
+            "--config_path", str(job_dir / "train_config.json"),
+            "--output_path", str(ckpt_dir),
+        ],
+        cancel_flag=cancel_flag,
+    )
+    if rc == 0 and not cancel_flag.exists():
+        (ckpt_dir / "adapter_meta.json").write_text(json.dumps({"model_id": "xtts_v2", "base_model": cfg.get("base_model", DEFAULT_BASE)}), encoding="utf-8")
+        emit_jsonl({"type": "checkpoint", "step": int(cfg.get("total_steps", 300)), "path": str(ckpt_dir)})
+        emit_jsonl({"type": "status", "stage": "done", "message": "XTTS-v2 fine-tuning completed."})
+    return rc
+
+
+def _run_infer(req: dict[str, Any]) -> int:
+    from TTS.api import TTS
+    from vocatuner.models.base import emit_jsonl
+
+    tts = TTS(model_name=req.get("base_model", DEFAULT_BASE))
+    out_wav = Path(req["out_wav_path"])
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    tts.tts_to_file(
+        text=req["text"],
+        speaker_wav=req.get("ref_audio_path"),
+        language=req.get("language", "tr"),
+        file_path=str(out_wav),
+    )
+    emit_jsonl({"type": "status", "stage": "done", "message": str(out_wav)})
+    return 0
+
+
 if __name__ == "__main__":
-    sys.exit(cli_dispatch("xtts_v2", "TTS"))
+    from vocatuner.models.adapters._common import run_adapter_cli
+
+    sys.exit(run_adapter_cli("xtts_v2", "TTS", _run_train, _run_infer))

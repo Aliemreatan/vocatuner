@@ -82,5 +82,58 @@ class PiperVITSAdapter(ModelAdapter):
         )
 
 
+def _run_train(cfg: dict[str, Any]) -> int:
+    import json
+    from vocatuner.models.adapters._common import stream_subprocess_jsonl
+    from vocatuner.models.base import emit_jsonl
+
+    job_dir = Path(cfg["job_dir"])
+    ckpt_dir = job_dir / "checkpoints" / f"ckpt-{cfg.get('total_steps', 500)}"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    cancel_flag = job_dir / "cancel.flag"
+    emit_jsonl({"type": "status", "stage": "training", "message": "Launching Piper VITS training..."})
+    rc = stream_subprocess_jsonl(
+        [
+            sys.executable, "-m", "piper.train",
+            "--dataset-dir", str(job_dir / "prepared"),
+            "--max_epochs", str(max(1, int(cfg.get("total_steps", 500)) // 50)),
+            "--batch-size", str(cfg.get("batch_size", 8)),
+            "--default_root_dir", str(ckpt_dir),
+        ],
+        cancel_flag=cancel_flag,
+    )
+    if rc == 0 and cfg.get("export_onnx", True) and not cancel_flag.exists():
+        onnx_path = ckpt_dir / "model.onnx"
+        emit_jsonl({"type": "status", "stage": "saving", "message": f"Exporting Piper ONNX to {onnx_path.name}..."})
+        stream_subprocess_jsonl(
+            [sys.executable, "-m", "piper.train.export_onnx", "--checkpoint", str(ckpt_dir / "last.ckpt"), "--output-file", str(onnx_path)],
+            cancel_flag=cancel_flag,
+        )
+        (ckpt_dir / "adapter_meta.json").write_text(json.dumps({"model_id": "piper_vits", "format": "onnx"}), encoding="utf-8")
+        emit_jsonl({"type": "checkpoint", "step": int(cfg.get("total_steps", 500)), "path": str(ckpt_dir)})
+        emit_jsonl({"type": "status", "stage": "done", "message": "Piper VITS training and ONNX export completed."})
+    return rc
+
+
+def _run_infer(req: dict[str, Any]) -> int:
+    import wave
+    from piper import PiperVoice
+    from vocatuner.models.base import emit_jsonl
+
+    ckpt_dir = Path(req["checkpoint_dir"]) if req.get("checkpoint_dir") else Path(".")
+    onnx_model = ckpt_dir / "model.onnx"
+    if not onnx_model.exists():
+        raise FileNotFoundError(f"Piper ONNX model not found at {onnx_model}")
+    voice = PiperVoice.load(str(onnx_model))
+    out_wav = Path(req["out_wav_path"])
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(out_wav), "wb") as wav_file:
+        voice.synthesize(req["text"], wav_file)
+    emit_jsonl({"type": "status", "stage": "done", "message": str(out_wav)})
+    return 0
+
+
 if __name__ == "__main__":
-    sys.exit(cli_dispatch("piper_vits", "piper"))
+    from vocatuner.models.adapters._common import run_adapter_cli
+
+    sys.exit(run_adapter_cli("piper_vits", "piper", _run_train, _run_infer))

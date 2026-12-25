@@ -110,6 +110,7 @@ def install_model_env(
 
     # Ensure vocatuner package code is importable inside the isolated venv for adapter runners
     repo_backend = str(Path(__file__).resolve().parents[2])
+    _write_backend_pth(venv_dir, repo_backend)
     site_pth_flag = _ready_marker(envs_dir, model_id)
     site_pth_flag.write_text(
         json.dumps(
@@ -127,3 +128,16 @@ def install_model_env(
     if on_log:
         on_log(f"Environment ready for {model_id}.")
     return venv_py
+
+
+def _write_backend_pth(venv_dir: Path, repo_backend: str) -> list[Path]:
+    """Write vocatuner_backend.pth into any POSIX or Windows site-packages folder found in venv_dir."""
+    written: list[Path] = []
+    candidates = [venv_dir / "Lib" / "site-packages"]
+    candidates.extend(venv_dir.glob("lib/python*/site-packages"))
+    for sp in candidates:
+        if sp.is_dir():
+            pth_file = sp / "vocatuner_backend.pth"
+            pth_file.write_text(repo_backend + "\n", encoding="utf-8")
+            written.append(pth_file)
+    return written

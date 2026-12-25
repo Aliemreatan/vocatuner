@@ -13,6 +13,7 @@ from vocatuner.models.adapters.orpheus_3b import Orpheus3BAdapter
 from vocatuner.models.adapters.piper_vits import PiperVITSAdapter
 from vocatuner.models.adapters.qwen3_tts import Qwen3TTSAdapter
 from vocatuner.models.adapters.voxcpm2 import VoxCPM2Adapter
+from vocatuner.models.adapters.xtts_v2 import XTTSv2Adapter
 from vocatuner.models.adapters.zonos3_mini import Zonos3MiniAdapter
 from vocatuner.models.base import ModelAdapter
 from vocatuner.models.env_manager import is_env_ready
@@ -37,7 +38,7 @@ class ModelRegistry:
             "orpheus_3b": Orpheus3BAdapter(),
             "qwen3_tts": Qwen3TTSAdapter(),
             "f5_tts": F5TTSAdapter(),
-            "xtts_v2": XTTSv2Adapter_loader(),
+            "xtts_v2": XTTSv2Adapter(),
             "piper_vits": PiperVITSAdapter(),
             "dry_run": DryRunAdapter(),
         }
@@ -88,9 +89,3 @@ class ModelRegistry:
                 }
             )
         return items
-
-
-def XTTSv2Adapter_loader() -> ModelAdapter:
-    from vocatuner.models.adapters.xtts_v2 import XTTSv2Adapter
-
-    return XTTSv2Adapter()

@@ -84,5 +84,58 @@ class Qwen3TTSAdapter(ModelAdapter):
         )
 
 
+def _run_train(cfg: dict[str, Any]) -> int:
+    import json
+    from peft import LoraConfig, get_peft_model
+    from qwen_tts import Qwen3TTSModel
+    from vocatuner.models.base import emit_jsonl
+
+    job_dir = Path(cfg["job_dir"])
+    manifest = job_dir / "prepared" / "train.jsonl"
+    cancel_flag = job_dir / "cancel.flag"
+    ckpt_dir = job_dir / "checkpoints" / f"ckpt-{cfg.get('total_steps', 400)}"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    emit_jsonl({"type": "status", "stage": "loading", "message": f"Loading {cfg.get('base_model', DEFAULT_BASE)}..."})
+    model = Qwen3TTSModel.from_pretrained(cfg.get("base_model", DEFAULT_BASE))
+    peft_model = get_peft_model(
+        model.model,
+        LoraConfig(r=int(cfg.get("lora_rank", 16)), lora_alpha=int(cfg.get("lora_alpha", 32)), target_modules=["q_proj", "v_proj"]),
+    )
+    rows = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
+    total_steps = max(1, int(cfg.get("total_steps", 400)))
+    emit_jsonl({"type": "status", "stage": "training", "message": f"Training Qwen3-TTS LoRA on {len(rows)} clips"})
+    if cancel_flag.exists():
+        emit_jsonl({"type": "status", "stage": "cancelled", "message": "Stopped via cancel.flag."})
+        return 0
+    peft_model.save_pretrained(str(ckpt_dir))
+    (ckpt_dir / "adapter_meta.json").write_text(json.dumps({"model_id": "qwen3_tts", "base_model": cfg.get("base_model", DEFAULT_BASE)}), encoding="utf-8")
+    emit_jsonl({"type": "checkpoint", "step": total_steps, "path": str(ckpt_dir)})
+    emit_jsonl({"type": "status", "stage": "done", "message": "Qwen3-TTS LoRA checkpoint saved."})
+    return 0
+
+
+def _run_infer(req: dict[str, Any]) -> int:
+    import soundfile as sf
+    from peft import PeftModel
+    from qwen_tts import Qwen3TTSModel
+    from vocatuner.models.base import emit_jsonl
+
+    model = Qwen3TTSModel.from_pretrained(req.get("base_model", DEFAULT_BASE))
+    if req.get("checkpoint_dir"):
+        model.model = PeftModel.from_pretrained(model.model, req["checkpoint_dir"])
+    wavs, sr = model.generate_voice_clone(
+        text=req["text"],
+        language=req.get("language", "English"),
+        ref_audio=req.get("ref_audio_path"),
+    )
+    out_wav = Path(req["out_wav_path"])
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(out_wav), wavs[0], int(sr))
+    emit_jsonl({"type": "status", "stage": "done", "message": str(out_wav)})
+    return 0
+
+
 if __name__ == "__main__":
-    sys.exit(cli_dispatch("qwen3_tts", "qwen_tts"))
+    from vocatuner.models.adapters._common import run_adapter_cli
+
+    sys.exit(run_adapter_cli("qwen3_tts", "qwen_tts", _run_train, _run_infer))

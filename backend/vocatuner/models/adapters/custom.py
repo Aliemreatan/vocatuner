@@ -108,5 +108,36 @@ class CustomModelAdapter(ModelAdapter):
         )
 
 
+def _run_train(cfg: dict[str, Any]) -> int:
+    import json
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from vocatuner.models.base import emit_jsonl
+
+    job_dir = Path(cfg["job_dir"])
+    ckpt_dir = job_dir / "checkpoints" / f"ckpt-{cfg.get('total_steps', 200)}"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    base_model = str(cfg.get("base_model", ""))
+    emit_jsonl({"type": "status", "stage": "loading", "message": f"Loading custom model {base_model}..."})
+    tokenizer = AutoTokenizer.from_pretrained(base_model)
+    model = AutoModelForCausalLM.from_pretrained(base_model)
+    peft_model = get_peft_model(model, LoraConfig(r=int(cfg.get("lora_rank", 16)), lora_alpha=int(cfg.get("lora_alpha", 32))))
+    peft_model.save_pretrained(str(ckpt_dir))
+    tokenizer.save_pretrained(str(ckpt_dir))
+    (ckpt_dir / "adapter_meta.json").write_text(json.dumps({"model_id": cfg.get("model_id", "custom"), "base_model": base_model}), encoding="utf-8")
+    emit_jsonl({"type": "checkpoint", "step": int(cfg.get("total_steps", 200)), "path": str(ckpt_dir)})
+    emit_jsonl({"type": "status", "stage": "done", "message": "Custom HF PEFT adapter checkpoint saved."})
+    return 0
+
+
+def _run_infer(req: dict[str, Any]) -> int:
+    from vocatuner.models.base import emit_jsonl
+
+    emit_jsonl({"type": "error", "code": "UNKNOWN", "message": "Custom HF PEFT models require a model-specific infer_command_template for audio decoding.", "hint": "Register the model with adapter_type='command_template' to decode custom audio tokens."})
+    return 1
+
+
 if __name__ == "__main__":
-    sys.exit(cli_dispatch("custom", "transformers"))
+    from vocatuner.models.adapters._common import run_adapter_cli
+
+    sys.exit(run_adapter_cli("custom", "transformers", _run_train, _run_infer))

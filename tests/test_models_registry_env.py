@@ -99,3 +99,36 @@ def test_custom_model_registered_and_resolved_from_store(tmp_path):
     # Base model override flows into build_train_command config
     cmd = adapter.build_train_command(tmp_path / "py", tmp_path / "job", TrainConfig(dataset_id="d1", model_id="custom_turkish_tts", job_dir=tmp_path / "job", base_model_override="other/repo"))
     assert "other/repo" in " ".join(cmd) or (tmp_path / "job" / "train_config.json").exists()
+
+
+def test_uninstalled_adapter_cli_emits_dependency_missing(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    job_dir = tmp_path / "orph_job"
+    job_dir.mkdir()
+    cfg = job_dir / "train_config.json"
+    cfg.write_text(json.dumps({"job_dir": str(job_dir), "base_model": "canopyai/orpheus-3b-0.1-pretrained"}), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-m", "vocatuner.models.adapters.orpheus_3b", "train", "--config", str(cfg)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    events = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+    assert any(e.get("type") == "error" and e.get("code") == "DEPENDENCY_MISSING" for e in events)
+
+
+def test_write_backend_pth_handles_posix_and_windows(tmp_path):
+    from vocatuner.models.env_manager import _write_backend_pth
+
+    posix_sp = tmp_path / "posix_venv" / "lib" / "python3.12" / "site-packages"
+    posix_sp.mkdir(parents=True)
+    win_sp = tmp_path / "win_venv" / "Lib" / "site-packages"
+    win_sp.mkdir(parents=True)
+    assert len(_write_backend_pth(tmp_path / "posix_venv", "/opt/vocatuner/backend")) == 1
+    assert (posix_sp / "vocatuner_backend.pth").read_text(encoding="utf-8").strip() == "/opt/vocatuner/backend"
+    assert len(_write_backend_pth(tmp_path / "win_venv", "C:\\vocatuner\\backend")) == 1
+    assert (win_sp / "vocatuner_backend.pth").read_text(encoding="utf-8").strip() == "C:\\vocatuner\\backend"
